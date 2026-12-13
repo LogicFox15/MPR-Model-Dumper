@@ -84,11 +84,11 @@ namespace RetroStudioPlugin.Files.FileData
                     CAnim animation = characterInfo.Anims[animationIndex];
                     var entry = new AnimationArrayEntry
                     {
-                        OutputSlot = animation.BaseInfo?.Index ?? (uint)animationIndex,
+                        OutputSlot = (uint)(animation.BaseInfo != null ? animation.BaseInfo.Index : animationIndex),
                         Offset = (uint)animationIndex,
                         Animation = animation,
                         GameAnimationName = characterInfo.NamePool.GetString(animation.BaseInfo?.PooledName),
-                        Size = animation.AnimCompStream?.TotalSize ?? 0
+                        Size = animation.AnimCompStream != null ? animation.AnimCompStream.TotalSize : 0u
                     };
 
                     if (animation.BaseInfo?.Type == AnimType.CompStream && animation.AnimCompStream != null)
