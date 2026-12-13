@@ -234,7 +234,11 @@ namespace MetroidPrimeRemasterModelDumper
                 try
                 {
                     CMDLExporter.ExportRig(sharedRigPath, chpr);
-                    Console.WriteLine("[CHPR] Shared rig exported. Animation tracks are not yet attached to this glTF.");
+                    bool appended = CHPRAnimationExporter.AppendToGltf(
+                        sharedRigPath + ".gltf", chpr, out string animationReport);
+                    Console.WriteLine("[CHPR] Shared animation export: " + animationReport);
+                    if (!appended)
+                        Console.WriteLine("[CHPR] Shared rig was written, but no animation clips produced glTF channels.");
                 }
                 catch (Exception ex)
                 {
