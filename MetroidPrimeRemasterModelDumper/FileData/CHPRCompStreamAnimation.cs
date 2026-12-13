@@ -465,36 +465,6 @@ namespace DKCTF
             return new InvalidDataException($"Invalid CompStream descriptor command #{commandIndex} at bit 0x{bitOffset:X}: {message}.");
         }
 
-        private static int GetBaseInfoSize(byte[] payload)
-        {
-            if (payload.Length < 10)
-                throw new InvalidDataException("Animation payload is too short to contain SBaseInfo.");
-            if (payload[0] != (byte)CHPRAnimationDecoder.AnimType.CompStream)
-                throw new InvalidDataException("Animation payload does not begin with a CompStream SBaseInfo.");
-
-            int offset = 6; // type, Unk1, Index, Unk3, Unk4
-            if (payload[5] != 0) // Unk4 controls the presence of Unk5.
-                offset++;
-
-            if (offset >= payload.Length)
-                throw new InvalidDataException("Truncated SBaseInfo before Unk6.");
-            byte unk6 = payload[offset++];
-            if (unk6 != 0)
-                offset++; // Unk7
-
-            offset++; // Unk8
-            if (offset >= payload.Length)
-                throw new InvalidDataException("Truncated SBaseInfo before shared-reference flag.");
-            bool hasSharedReference = payload[offset++] != 0;
-            if (hasSharedReference)
-                offset = checked(offset + 4); // SharedReference
-
-            offset = checked(offset + 4); // Unk10 and Unk12
-            if (offset > payload.Length)
-                throw new InvalidDataException("SBaseInfo extends beyond the animation-table payload.");
-            return offset;
-        }
-
         private static byte[] Slice(byte[] data, int offset, int count)
         {
             if (offset < 0 || count < 0 || offset > data.Length - count)
