@@ -15,6 +15,29 @@ namespace RetroStudioPlugin.Files.FileData
     {
         public List<CharacterInfo> CharacterInfos = new List<CharacterInfo>();
 
+        /// <summary>
+        /// Controls optional CHPR animation diagnostic output. Normal animation
+        /// parsing and export are not disabled by this setting.
+        /// </summary>
+        public static bool DiagnosticsEnabled { get; set; } = false;
+
+        public List<AnimationArrayEntry> animations = new List<AnimationArrayEntry>();
+
+        public class AnimationArrayEntry
+        {
+            public uint OutputSlot;
+            public uint Offset;
+            public uint Size;
+            public CAnim Animation;
+            public CHPRCompStreamAnimation.ParsedClip CompStreamClip;
+            public string CompStreamParseError;
+            public string GameAnimationName;
+            public int GameAnimationNameIndex = -1;
+            public int BytesParsed;
+            public byte[] TrailingData = Array.Empty<byte>();
+            public string ParseError;
+        }
+
         private CAssetHeader CAssetHeader;
 
 
@@ -46,6 +69,47 @@ namespace RetroStudioPlugin.Files.FileData
 
             if (reader.Position > bodyEnd)
                 throw new InvalidDataException("CHPR character data extends beyond the RFRM body.");
+
+            BuildAnimationEntries();
+        }
+
+        private void BuildAnimationEntries()
+        {
+            animations.Clear();
+            for (int characterIndex = 0; characterIndex < CharacterInfos.Count; characterIndex++)
+            {
+                CharacterInfo characterInfo = CharacterInfos[characterIndex];
+                for (int animationIndex = 0; animationIndex < characterInfo.Anims.Count; animationIndex++)
+                {
+                    CAnim animation = characterInfo.Anims[animationIndex];
+                    var entry = new AnimationArrayEntry
+                    {
+                        OutputSlot = animation.BaseInfo?.Index ?? (uint)animationIndex,
+                        Offset = (uint)animationIndex,
+                        Animation = animation,
+                        GameAnimationName = characterInfo.NamePool.GetString(animation.BaseInfo?.PooledName),
+                        Size = animation.AnimCompStream?.TotalSize ?? 0
+                    };
+
+                    if (animation.BaseInfo?.Type == AnimType.CompStream && animation.AnimCompStream != null)
+                    {
+                        try
+                        {
+                            byte[] rawCompStream = animation.AnimCompStream.ToRawCompStream();
+                            entry.CompStreamClip = CHPRCompStreamAnimation.ParseRemastered(rawCompStream);
+                        }
+                        catch (Exception ex)
+                        {
+                            entry.CompStreamParseError = $"{ex.GetType().Name}: {ex.Message}";
+                            Console.WriteLine($"[CHPR] Animation {characterIndex}:{animationIndex} " +
+                                $"(name=\"{entry.GameAnimationName}\", slot={entry.OutputSlot}) " +
+                                $"CompStream parse failed: {entry.CompStreamParseError}");
+                        }
+                    }
+
+                    animations.Add(entry);
+                }
+            }
         }
 
         public class CharacterInfo
@@ -70,6 +134,9 @@ namespace RetroStudioPlugin.Files.FileData
             public List<BoneData> Bones = new List<BoneData>();
             public List<string> SkinnedBones = new List<string>();
             public List<int> SkinnedBoneNodeIndices = new List<int>();
+            public List<SRenderContext> RenderContexts = new List<SRenderContext>();
+
+            public byte NumModels => ModelCount;
 
             public List<SChannel> Channels = new List<SChannel>();
             public List<SFragDecode> FragDecodes = new List<SFragDecode>();
@@ -99,6 +166,8 @@ namespace RetroStudioPlugin.Files.FileData
                 AnimContext = new SAnimContext(reader);
                 AbsContext = new SAbsContext(reader);
                 RenderContext = new SRenderContext(reader);
+                if (RenderContext != null)
+                    RenderContexts.Add(RenderContext);
 
                 // SChannel::Load has its own leading count byte. The following
                 // ChannelCount byte is a separate CCharInfo field.
@@ -302,6 +371,11 @@ namespace RetroStudioPlugin.Files.FileData
             public Matrix4x4 WorldTransform = Matrix4x4.Identity;
             public bool HasInverseBindMatrix;
             public bool HasWorldTransform;
+
+            // Retained as compatibility placeholders for legacy diagnostic code.
+            // Remastered animation mapping uses AnimContext.NodeSet IDs directly.
+            public int PoseAddress = -1;
+            public string PoseAddressRecordType = "unresolved";
         }
 
         public class SPoseInfo
@@ -719,6 +793,37 @@ namespace RetroStudioPlugin.Files.FileData
 
                 if (reader.Position - start != TotalSize)
                     throw new InvalidDataException("Remastered CompStream did not consume its declared size.");
+            }
+
+            /// <summary>
+            /// Reconstructs the complete serialized CompStream block, including
+            /// its parsed 24-byte header and any extension bytes, for the shared
+            /// CompStream decoder.
+            /// </summary>
+            public byte[] ToRawCompStream()
+            {
+                if (TotalSize > int.MaxValue)
+                    throw new InvalidDataException($"Remastered CompStream is too large: {TotalSize} bytes.");
+
+                using (var stream = new MemoryStream(checked((int)TotalSize)))
+                using (var writer = new BinaryWriter(stream))
+                {
+                    writer.Write(TotalSize);
+                    writer.Write(DataOffset);
+                    writer.Write(Unk3);
+                    writer.Write(Unk4);
+                    writer.Write(Scale);
+                    writer.Write(Unk6);
+                    writer.Write(Unk7);
+                    writer.Write(Unk8);
+                    writer.Write(HeaderExtension ?? Array.Empty<byte>());
+                    writer.Write(Data ?? Array.Empty<byte>());
+
+                    if (stream.Length != TotalSize)
+                        throw new InvalidDataException($"Reconstructed Remastered CompStream has {stream.Length} bytes; header declares {TotalSize}.");
+
+                    return stream.ToArray();
+                }
             }
         }
 
