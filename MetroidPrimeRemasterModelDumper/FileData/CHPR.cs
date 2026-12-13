@@ -25,6 +25,10 @@ namespace RetroStudioPlugin.Files.FileData
 
         public class AnimationArrayEntry
         {
+            public int CharacterInfoIndex;
+            public int AnimationIndex;
+            public CHPR.SBaseInfo.AnimType? AnimationType;
+            public string UnsupportedReason;
             public uint OutputSlot;
             public uint Offset;
             public uint Size;
@@ -84,6 +88,9 @@ namespace RetroStudioPlugin.Files.FileData
                     CAnim animation = characterInfo.Anims[animationIndex];
                     var entry = new AnimationArrayEntry
                     {
+                        CharacterInfoIndex = characterIndex,
+                        AnimationIndex = animationIndex,
+                        AnimationType = animation.BaseInfo?.Type,
                         OutputSlot = (uint)(animation.BaseInfo != null ? animation.BaseInfo.Index : animationIndex),
                         Offset = (uint)animationIndex,
                         Animation = animation,
@@ -101,10 +108,23 @@ namespace RetroStudioPlugin.Files.FileData
                         catch (Exception ex)
                         {
                             entry.CompStreamParseError = $"{ex.GetType().Name}: {ex.Message}";
+                            entry.UnsupportedReason = $"CompStream parse failed: {entry.CompStreamParseError}";
                             Console.WriteLine($"[CHPR] Animation {characterIndex}:{animationIndex} " +
                                 $"(name=\"{entry.GameAnimationName}\", slot={entry.OutputSlot}) " +
                                 $"CompStream parse failed: {entry.CompStreamParseError}");
                         }
+                    }
+                    else if (animation.BaseInfo?.Type == AnimType.CompStream)
+                    {
+                        entry.UnsupportedReason = "CompStream payload is missing.";
+                    }
+                    else if (animation.BaseInfo != null)
+                    {
+                        entry.UnsupportedReason = $"{animation.BaseInfo.Type} animation data is parsed but not exported to skeletal glTF.";
+                    }
+                    else
+                    {
+                        entry.UnsupportedReason = "Animation has no parsed base-info record.";
                     }
 
                     animations.Add(entry);
