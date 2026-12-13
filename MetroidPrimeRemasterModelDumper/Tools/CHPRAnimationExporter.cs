@@ -485,6 +485,20 @@ namespace EvilWithin2Tool
         }
 
 
+        /// <summary>
+        /// Converts an SNodeSet partial ID into the destination address used
+        /// by the CompStream sampling bytecode:
+        ///     partial ID = lane + element * 0x20
+        ///     destination = lane + element * 0x40
+        /// The low five bits are the lane; the remaining bits are the element.
+        /// </summary>
+        private static int EncodePoseDestination(ushort partialId)
+        {
+            int lane = partialId & 0x1F;
+            int element = partialId >> 5;
+            return lane | (element << 6);
+        }
+
         private static Dictionary<int, List<BoneTrack>> BuildAnimationNodeSetTracks(
             CHPR.CharacterInfo characterInfo,
             IEnumerable<Node> gltfNodes,
@@ -528,13 +542,20 @@ namespace EvilWithin2Tool
                     group => group.ToList(),
                     StringComparer.Ordinal);
 
-            // Collect every NodeSet entry that produces the same candidate
-            // CompStream destination when its packed ID is reduced to 16 bits.
+            // NodeSet stores a partial ID using a five-bit lane and 0x20-byte
+            // element units. CompStream sampling destinations use the same lane
+            // but 0x40-byte element units. Re-encode each partial ID before
+            // looking up the pose destination.
+            //
+            // This conversion is validated by the supplied sample: partial ID
+            // 0x00A0 (cinematic_root.anchorBlend) maps to destination 0x0140,
+            // 0x0140 (vfx) maps to 0x0280, and so on.
             var indicesByAddress = new Dictionary<int, List<int>>();
 
             for (int i = 0; i < nodeSet.NodeIDs.Length; i++)
             {
-                int address = (int)(nodeSet.NodeIDs[i] & 0xFFFFu);
+                ushort partialId = (ushort)(nodeSet.NodeIDs[i] & 0xFFFFu);
+                int address = EncodePoseDestination(partialId);
 
                 if (!indicesByAddress.TryGetValue(address, out List<int> indices))
                 {
@@ -679,6 +700,9 @@ namespace EvilWithin2Tool
                 nodeMatches++;
             }
 
+            diagnostics.AppendLine(
+                "NODESET DESTINATION ENCODING: partial ID uses 0x20-byte element units; " +
+                "CompStream destination uses 0x40-byte element units (five-bit lane preserved).");
             diagnostics.AppendLine(
                 "NODESET MAP SUMMARY: " +
                 $"nodeSetEntries={nodeSet.NodeIDs.Length}; " +
@@ -1339,17 +1363,15 @@ namespace EvilWithin2Tool
                 diagnostics.AppendLine($"AbsContext.Section5 entries={characterInfo.AbsContext.Section5?.Length ?? 0}.");
             }
 
-            // Opcode 2 outputs ten-float transforms. In the native destination
-            // format, each transform occupies five eight-byte offset units.
+            // Opcode 2 outputs ten-float transforms. Identify them by their
+            // decoded value shape rather than assuming a destination lane.
+            // Each transform advances five 0x40-byte destination elements.
             var rows = new List<(int Address, int Element, int Index)>();
 
             if (pose?.Transforms != null)
             {
                 rows = pose.Transforms
-                    .Where(pair =>
-                        (pair.Key & 0x3F) == 2 &&
-                        pair.Value != null &&
-                        pair.Value.Length == 10)
+                    .Where(pair => pair.Value != null && pair.Value.Length == 10)
                     .Select(pair =>
                     {
                         int element = (pair.Key >> 6) & 0x3FF;
@@ -1371,7 +1393,7 @@ namespace EvilWithin2Tool
                 }
             }
 
-            diagnostics.AppendLine($"Slot-2 transform rows={rows.Count}; indicesAreDenseFromZero={denseIndices}.");
+            diagnostics.AppendLine($"Ten-float transform rows={rows.Count}; indicesAreDenseFromZero={denseIndices}.");
 
             var contexts = characterInfo.RenderContexts ?? new List<CHPR.SRenderContext>();
 
