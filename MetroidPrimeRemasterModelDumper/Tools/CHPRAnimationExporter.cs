@@ -19,9 +19,14 @@ namespace EvilWithin2Tool
     /// </summary>
     public static class CHPRAnimationExporter
     {
-        // CompStream frame indices are sampled at the game's nominal 30 Hz animation rate.
-        // glTF stores animation key times in seconds; Blender's scene FPS controls timeline-frame placement.
+        // Game-authored animation keys are at 30 Hz. Runtime evaluation interpolates
+        // between those authored samples for 60 Hz presentation, so retain the 30 Hz
+        // source keys rather than inventing additional samples.
         private const float GameFramesPerSecond = 30.0f;
+        private const string AnimationScopeNote =
+            "Limitations: only CompStream skeletal TRS channels are baked. Sequence/Grid blending, " +
+            "Pose.Floats/Ints/Flags, events/actions/transitions/fades, and native additive-clip " +
+            "semantics are not represented in this glTF export.";
         // Keep glTF binary buffers below the 2 GiB merge limit while preserving a single rig and animation file.
         private const int MaxGltfBufferSizeBytes = 512 * 1024 * 1024;
         // Raw diagnostics are written beside the glTF, never mixed into the normal export path.
@@ -49,6 +54,11 @@ namespace EvilWithin2Tool
         /// </summary>
         public static bool AppendToGltf(string gltfPath, CHPR chpr, out string report)
         {
+            return AppendToGltf(gltfPath, chpr, 0, out report);
+        }
+
+        public static bool AppendToGltf(string gltfPath, CHPR chpr, int characterInfoIndex, out string report)
+        {
             bool diagnosticsEnabled = CHPR.DiagnosticsEnabled;
             report = string.Empty;
             if (string.IsNullOrWhiteSpace(gltfPath))
@@ -66,6 +76,16 @@ namespace EvilWithin2Tool
                 report = "CHPR has no parsed CharacterInfo skeleton.";
                 return false;
             }
+            if (characterInfoIndex < 0 || characterInfoIndex >= chpr.CharacterInfos.Count)
+            {
+                report = $"CharacterInfo index {characterInfoIndex} is outside the parsed CHPR range (0..{chpr.CharacterInfos.Count - 1}).";
+                return false;
+            }
+
+            CHPR.CharacterInfo characterInfo = chpr.CharacterInfos[characterInfoIndex];
+            List<CHPR.AnimationArrayEntry> animationEntries = chpr.animations
+                .Where(entry => entry.CharacterInfoIndex == characterInfoIndex)
+                .ToList();
 
             string outputDirectory = Path.GetDirectoryName(gltfPath) ?? string.Empty;
             string diagnosticsPath = Path.Combine(outputDirectory, Path.GetFileNameWithoutExtension(gltfPath) + "_Diagnostics.txt");
@@ -74,13 +94,13 @@ namespace EvilWithin2Tool
             diagnostics.AppendLine("CHPR CompStream Animation Diagnostics");
             diagnostics.AppendLine($"GeneratedUtc: {DateTime.UtcNow:O}");
             diagnostics.AppendLine($"SharedAnimationGltf: {gltfPath}");
+            diagnostics.AppendLine($"CharacterInfoIndex: {characterInfoIndex}; animationEntries={animationEntries.Count}");
+            diagnostics.AppendLine(AnimationScopeNote);
             diagnostics.AppendLine("Purpose: capture CompStream bytes, sampling-bytecode interpretation, sampled output values, and mapped CHPR pose addresses.");
             diagnostics.AppendLine("RawCompStream files contain the parsed CompStream byte array supplied to this decoder, not a separately re-read or re-decompressed file.");
             diagnostics.AppendLine("Pose snapshots show decoded Pose.Transforms results; they are not direct snapshots of internal allocation bytes before/after each native handler write.");
             diagnostics.AppendLine("Important: lower-16-bit candidate comparisons in this file are diagnostic-only; they do not change animation mapping.");
             diagnostics.AppendLine();
-
-            CHPR.CharacterInfo characterInfo = chpr.CharacterInfos[0];
 
             // Keep the legacy PoseAddress list for diagnostics only.
             // CompStream destination mapping will use AnimContext.NodeSet instead.
@@ -126,7 +146,7 @@ namespace EvilWithin2Tool
             {
                 model = ModelRoot.Load(gltfPath);
                 Console.WriteLine($"[CHPR] Shared animation target loaded: nodes={model.LogicalNodes.Count()}, " +
-                    $"constantPools={constantPools.Count}, parsedClips={chpr.animations.Count(a => a.CompStreamClip != null)}.");
+                    $"constantPools={constantPools.Count}, parsedClips={animationEntries.Count(a => a.CompStreamClip != null)}.");
             }
             catch (Exception ex)
             {
@@ -156,12 +176,26 @@ namespace EvilWithin2Tool
             int clipsSkipped = 0;
             var warnings = new List<string>();
 
-            for (int entryIndex = 0; entryIndex < chpr.animations.Count; entryIndex++)
+            int unsupportedTypeCount = animationEntries.Count(entry =>
+                entry.AnimationType.HasValue && entry.AnimationType.Value != CHPR.SBaseInfo.AnimType.CompStream);
+            int compStreamParseFailureCount = animationEntries.Count(entry =>
+                entry.AnimationType == CHPR.SBaseInfo.AnimType.CompStream && entry.CompStreamClip == null);
+            if (unsupportedTypeCount > 0)
+                warnings.Add($"{unsupportedTypeCount} Sequence/Grid animation(s) were parsed but are not exported.");
+            if (compStreamParseFailureCount > 0)
+                warnings.Add($"{compStreamParseFailureCount} CompStream animation(s) could not be parsed.");
+            warnings.Add("Native additive-clip semantics have not been recovered from the serialized CAnim base-info; additive clips, if present, may require a different bake rule.");
+
+            for (int entryIndex = 0; entryIndex < animationEntries.Count; entryIndex++)
             {
-                CHPR.AnimationArrayEntry entry = chpr.animations[entryIndex];
+                CHPR.AnimationArrayEntry entry = animationEntries[entryIndex];
                 CHPRCompStreamAnimation.ParsedClip clip = entry.CompStreamClip;
                 if (clip == null || clip.FrameCount == 0)
+                {
+                    if (!string.IsNullOrWhiteSpace(entry.UnsupportedReason))
+                        warnings.Add($"entry {entryIndex} (CharacterInfo {characterInfoIndex}, slot {entry.OutputSlot}, name=\"{entry.GameAnimationName}\"): {entry.UnsupportedReason}");
                     continue;
+                }
 
                 if (clip.FrameCount > 100000)
                 {
@@ -172,7 +206,7 @@ namespace EvilWithin2Tool
 
                 Stopwatch clipTimer = Stopwatch.StartNew();
                 string gameNameForLog = entry.GameAnimationName ?? "(unresolved)";
-                Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{chpr.animations.Count} " +
+                Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
                     $"(slot={entry.OutputSlot}, name=\"{gameNameForLog}\", entry={entryIndex}): beginning bake, " +
                     $"frames={clip.FrameCount}, streams={clip.Streams.Count}.");
 
@@ -290,7 +324,7 @@ namespace EvilWithin2Tool
                         }
 
                         clipsSkipped++;
-                        Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{chpr.animations.Count} " +
+                        Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
                             $"(slot={entry.OutputSlot}): no frame-zero pose addresses matched exported rig nodes; " +
                             $"skipping after {clipTimer.Elapsed.TotalSeconds:0.00}s.");
                         continue;
@@ -323,7 +357,7 @@ namespace EvilWithin2Tool
 
                         if (frame == 0 || frame + 1 == clip.FrameCount || (frame + 1) % progressInterval == 0)
                         {
-                            Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{chpr.animations.Count} " +
+                            Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
                                 $"(slot={entry.OutputSlot}): sampled frame {frame + 1}/{clip.FrameCount}; " +
                                 $"activeAddresses={clipTracksByAddress.Count}, elapsed={clipTimer.Elapsed.TotalSeconds:0.00}s.");
                         }
@@ -339,7 +373,7 @@ namespace EvilWithin2Tool
                         clipsSkipped++;
                         if (diagnosticsEnabled)
                             diagnostics.AppendLine("  BakeDecision: skipped because sampled frames produced no finite mapped transforms.");
-                        Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{chpr.animations.Count} " +
+                        Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
                             $"(slot={entry.OutputSlot}): sampled successfully but produced no finite mapped transforms; " +
                             $"elapsed={clipTimer.Elapsed.TotalSeconds:0.00}s.");
                         continue;
@@ -348,7 +382,7 @@ namespace EvilWithin2Tool
                     string animationName = BuildAnimationName(entry, entryIndex);
                     Animation animation = model.CreateAnimation(animationName);
 
-                    Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{chpr.animations.Count} " +
+                    Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
                         $"(slot={entry.OutputSlot}): creating {clipChannelCount} channels across {tracksWithData.Count} nodes.");
 
                     foreach (BoneTrack track in tracksWithData)
@@ -363,7 +397,7 @@ namespace EvilWithin2Tool
                     if (diagnosticsEnabled)
                         diagnostics.AppendLine($"  BakeDecision: baked; exactMatchedDestinations={clipTracksByAddress.Count}; " +
                             $"animatedBoneNodes={tracksWithData.Count}; channels={clipChannelCount}.");
-                    Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{chpr.animations.Count} " +
+                    Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
                         $"(slot={entry.OutputSlot}): baked successfully in {clipTimer.Elapsed.TotalSeconds:0.00}s.");
                 }
                 catch (Exception ex)
@@ -373,7 +407,7 @@ namespace EvilWithin2Tool
                     warnings.Add(warning);
                     if (diagnosticsEnabled)
                         diagnostics.AppendLine($"  BakeDecision: ERROR {ex.GetType().Name}: {ex.Message}");
-                    Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{chpr.animations.Count} " +
+                    Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
                         $"(slot={entry.OutputSlot}) failed after {clipTimer.Elapsed.TotalSeconds:0.00}s: " +
                         $"{ex.GetType().Name}: {ex.Message}");
                 }
@@ -382,7 +416,7 @@ namespace EvilWithin2Tool
             if (diagnosticsEnabled)
             {
                 diagnostics.AppendLine();
-                diagnostics.AppendLine($"BAKE SUMMARY: clipsWithCompStream={chpr.animations.Count(a => a.CompStreamClip != null)}; " +
+                diagnostics.AppendLine($"BAKE SUMMARY: clipsWithCompStream={animationEntries.Count(a => a.CompStreamClip != null)}; " +
                     $"animationsAdded={animationsAdded}; channelsAdded={channelsAdded}; skippedClips={clipsSkipped}; " +
                     $"matchedBoneNodes={nodeMatches}; mappedFullAddressGroups={tracksByAddress.Count}.");
             }
@@ -397,8 +431,8 @@ namespace EvilWithin2Tool
                         $"matchedRigNodes={nodeMatches}, mappedFullAddressGroups={tracksByAddress.Count}, " +
                         $"animationsAdded=0; details={diagnosticsPath}.");
                 }
-                report = $"No CompStream clips produced mapped glTF channels. Matched skeleton nodes={nodeMatches}; " +
-                    $"CompStream clips={chpr.animations.Count(a => a.CompStreamClip != null)}; skipped={clipsSkipped}." +
+                report = $"CharacterInfo {characterInfoIndex}: no CompStream clips produced mapped glTF channels. Matched skeleton nodes={nodeMatches}; " +
+                    $"CompStream clips={animationEntries.Count(a => a.CompStreamClip != null)}; skipped={clipsSkipped}. {AnimationScopeNote}" +
                     (diagnosticsEnabled ? $" Diagnostics: {diagnosticsPath}." : string.Empty);
                 if (warnings.Count > 0)
                     report += " " + string.Join(" | ", warnings.Take(4));
@@ -441,8 +475,9 @@ namespace EvilWithin2Tool
                     $"animationsAdded={animationsAdded}, channelsAdded={channelsAdded}; details={diagnosticsPath}.");
             }
 
-            report = $"Added {animationsAdded} animation(s), {channelsAdded} channels, and matched {nodeMatches} bone nodes " +
-                $"at {GameFramesPerSecond:0} FPS; skipped {clipsSkipped} clips; elapsed={totalTimer.Elapsed.TotalSeconds:0.00}s." +
+            report = $"CharacterInfo {characterInfoIndex}: added {animationsAdded} animation(s), {channelsAdded} channels, and matched {nodeMatches} bone nodes " +
+                $"at {GameFramesPerSecond:0} authored FPS; skipped {clipsSkipped} CompStream clips; elapsed={totalTimer.Elapsed.TotalSeconds:0.00}s. " +
+                AnimationScopeNote +
                 (diagnosticsEnabled ? $" Diagnostics: {diagnosticsPath}." : string.Empty);
             if (warnings.Count > 0)
                 report += " Warnings: " + string.Join(" | ", warnings.Take(4));
