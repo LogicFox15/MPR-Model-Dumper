@@ -684,12 +684,15 @@ namespace RetroStudioPlugin.Files.FileData
             public uint Unk7;
             public ushort Unk8;
 
+            public byte[] HeaderExtension = Array.Empty<byte>();
             public byte[] Data;
 
             public CPooledName PooledName;
 
             public CAnimCompStream(FileReader reader)
             {
+                long start = reader.Position;
+
                 TotalSize = reader.ReadUInt32();
                 DataOffset = reader.ReadUInt16();
                 Unk3 = reader.ReadUInt16();
@@ -699,7 +702,25 @@ namespace RetroStudioPlugin.Files.FileData
                 Unk7 = reader.ReadUInt32();
                 Unk8 = reader.ReadUInt16();
 
-                Data = reader.ReadBytes((int)(TotalSize - DataOffset));
+                const int ParsedHeaderSize = 24;
+                if (TotalSize < ParsedHeaderSize || TotalSize > int.MaxValue)
+                    throw new InvalidDataException($"Invalid Remastered CompStream size: {TotalSize}.");
+                if (DataOffset < ParsedHeaderSize || DataOffset > TotalSize)
+                    throw new InvalidDataException($"Invalid Remastered CompStream data offset: {DataOffset}.");
+
+                int extensionSize = DataOffset - ParsedHeaderSize;
+                int dataSize = checked((int)(TotalSize - DataOffset));
+
+                HeaderExtension = reader.ReadBytes(extensionSize);
+                if (HeaderExtension.Length != extensionSize)
+                    throw new EndOfStreamException("Unexpected end of Remastered CompStream header extension.");
+
+                Data = reader.ReadBytes(dataSize);
+                if (Data.Length != dataSize)
+                    throw new EndOfStreamException("Unexpected end of Remastered CompStream data.");
+
+                if (reader.Position - start != TotalSize)
+                    throw new InvalidDataException("Remastered CompStream did not consume its declared size.");
             }
         }
 
