@@ -61,8 +61,7 @@ namespace RetroStudioPlugin.Files.FileData
             public byte AnchorCount;
             public ushort AnimationCount;
             public ushort AnimationParameterCount;
-            public ushort AnimationNameSet;
-            public ushort UnknownHeaderValue;
+            public short AnimationNameSet;
 
             public bool HasStreamFragDecodeData;
             public bool HasConstPool;
@@ -133,9 +132,8 @@ namespace RetroStudioPlugin.Files.FileData
                         ConstPools.Add(new SConstPool(reader));
                 }
 
-                // Native CCharInfo calls this mAnimNameSet, not an animation count.
-                UnknownHeaderValue = reader.ReadUInt16();
-                AnimationNameSet = UnknownHeaderValue;
+                // Native CCharInfo stores this as a signed short name-set index.
+                AnimationNameSet = reader.ReadInt16();
 
                 for (int i = 0; i < AnimationCount; i++)
                     Anims.Add(new CAnim(reader));
