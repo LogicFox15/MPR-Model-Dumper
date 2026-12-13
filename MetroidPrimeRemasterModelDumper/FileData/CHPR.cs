@@ -1,6 +1,9 @@
 ﻿using AvaloniaToolbox.Core.IO;
 using DKCTF;
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Reflection.Metadata.Ecma335;
 using System.Xml.Linq;
@@ -24,24 +27,50 @@ namespace RetroStudioPlugin.Files.FileData
             ReadCharacterProject(reader);
         }
 
-
         private void ReadCharacterProject(FileReader reader)
         {
-            // Asset header
+            // The RFRM descriptor has already been consumed by FileForm. DataSize
+            // describes the bytes following that 0x20-byte descriptor; the resource
+            // footer is outside this range.
+            long bodyEnd = checked(reader.BaseStream.Position + (long)FileHeader.DataSize);
+            if (bodyEnd < reader.Position || bodyEnd > reader.BaseStream.Length)
+                throw new InvalidDataException($"Invalid CHPR RFRM body boundary 0x{bodyEnd:X}.");
+
             CAssetHeader = reader.ReadStruct<CAssetHeader>();
-            byte num = reader.ReadByte();
-            for (int i = 0; i < num; i++)
+            byte count = reader.ReadByte();
+            for (int i = 0; i < count; i++)
             {
-                CharacterInfos.Add(new CharacterInfo(reader));
+                bool isLastCharacterInfo = i == count - 1;
+                CharacterInfos.Add(new CharacterInfo(reader, bodyEnd, isLastCharacterInfo));
             }
+
+            if (reader.Position > bodyEnd)
+                throw new InvalidDataException("CHPR character data extends beyond the RFRM body.");
         }
 
         public class CharacterInfo
         {
             public NamePool NamePool;
+            public SPoseInfo PoseInfo;
+            public SAnimContext AnimContext;
+            public SAbsContext AbsContext;
+            public SRenderContext RenderContext;
+
+            public byte ModelCount;
+            public byte ChannelCount;
+            public byte AnchorCount;
+            public ushort AnimationCount;
+            public ushort AnimationParameterCount;
+            public ushort AnimationNameSet;
+            public ushort UnknownHeaderValue;
+
+            public bool HasStreamFragDecodeData;
+            public bool HasConstPool;
+            public bool HasCollisionPrimData;
 
             public List<BoneData> Bones = new List<BoneData>();
             public List<string> SkinnedBones = new List<string>();
+            public List<int> SkinnedBoneNodeIndices = new List<int>();
 
             public List<SChannel> Channels = new List<SChannel>();
             public List<SFragDecode> FragDecodes = new List<SFragDecode>();
@@ -50,176 +79,247 @@ namespace RetroStudioPlugin.Files.FileData
             public List<SAnchorInfo> AnchorInfos = new List<SAnchorInfo>();
             public List<SModelNode> ModelNodes = new List<SModelNode>();
             public SSubCharData SubCharData;
+            public SComplexDataSet ComplexDataSet;
+            public SEnumDataSet EnumDataSet;
 
-            public CharacterInfo(FileReader reader)
+            public List<CObjectId> AnimationGuids = new List<CObjectId>();
+            public List<uint> LegacyAnimationIds = new List<uint>();
+
+            // The remaining native optional sections (collision/effects/actions/
+            // transitions/events) are retained byte-for-byte until their variable
+            // length subformats are implemented.
+            public long OptionalTailOffset = -1;
+            public byte[] OptionalTailData = Array.Empty<byte>();
+            public long UnparsedParameterTailOffset = -1;
+            public byte[] UnparsedParameterTail = Array.Empty<byte>();
+
+            public CharacterInfo(FileReader reader, long bodyEnd, bool mayConsumeTrailingOptionalData)
             {
-                // Name pool
                 NamePool = new NamePool(reader);
-                byte unk1 = reader.ReadByte();
-                byte unk2 = reader.ReadByte();
-                byte[] data = reader.ReadBytes(8);
-                SAnimContext animCtxLoadDummy = new SAnimContext(reader);
-                SAbsContext absContext = new SAbsContext(reader);
-                SRenderContext renderContext = new SRenderContext(reader);
+                PoseInfo = new SPoseInfo(reader);
+                AnimContext = new SAnimContext(reader);
+                AbsContext = new SAbsContext(reader);
+                RenderContext = new SRenderContext(reader);
 
-                /* SChannelLoad::Load */
-                byte numChannels = reader.ReadByte();
-                for (int i = 0; i < numChannels; i++)
+                // SChannel::Load has its own leading count byte. The following
+                // ChannelCount byte is a separate CCharInfo field.
+                byte channelArrayCount = reader.ReadByte();
+                for (int i = 0; i < channelArrayCount; i++)
                     Channels.Add(new SChannel(reader));
 
-                byte numModels = reader.ReadByte();
-                byte unk4 = reader.ReadByte();
-                byte numAnchorInfos = reader.ReadByte();
-                ushort numAnims = reader.ReadUInt16();
-                ushort numAnimParams = reader.ReadUInt16();
+                ModelCount = reader.ReadByte();
+                ChannelCount = reader.ReadByte();
+                AnchorCount = reader.ReadByte();
+                AnimationCount = reader.ReadUInt16();
+                AnimationParameterCount = reader.ReadUInt16();
 
-                bool hasStreamFragDecodeData = reader.ReadBoolean();
-                if (hasStreamFragDecodeData)
+                HasStreamFragDecodeData = reader.ReadBoolean();
+                if (HasStreamFragDecodeData)
                 {
-                    uint fragDecodeCount = reader.ReadUInt32();
-                    for (int i = 0; i < fragDecodeCount; i++)
+                    uint count = reader.ReadUInt32();
+                    if (count > 0x10000)
+                        throw new InvalidDataException($"Unreasonable CHPR fragment-decode count: {count}.");
+                    for (int i = 0; i < count; i++)
                         FragDecodes.Add(new SFragDecode(reader));
                 }
 
-                bool hasConstPool = reader.ReadBoolean();
-                if (hasConstPool)
+                HasConstPool = reader.ReadBoolean();
+                if (HasConstPool)
                 {
-                    uint constPoolCount = reader.ReadUInt32();
-                    for (int i = 0; i < constPoolCount; i++)
+                    uint count = reader.ReadUInt32();
+                    if (count > 0x10000)
+                        throw new InvalidDataException($"Unreasonable CHPR constant-pool count: {count}.");
+                    for (int i = 0; i < count; i++)
                         ConstPools.Add(new SConstPool(reader));
                 }
 
-                ushort unk10 = reader.ReadUInt16();
-                if (numAnims > 0)
-                {
-                    for (int i = 0; i < numAnims; i++)
-                        Anims.Add(new CAnim(reader));
-                }
+                // Native CCharInfo calls this mAnimNameSet, not an animation count.
+                UnknownHeaderValue = reader.ReadUInt16();
+                AnimationNameSet = UnknownHeaderValue;
 
-                if (numAnchorInfos > 0)
-                {
-                    for (int i = 0; i < numAnchorInfos; i++)
-                        AnchorInfos.Add(new SAnchorInfo(reader));
-                }
+                for (int i = 0; i < AnimationCount; i++)
+                    Anims.Add(new CAnim(reader));
 
-                if (numModels > 0)
-                {
-                    for (int i = 0; i < numModels; i++)
-                        ModelNodes.Add(new SModelNode(reader));
-                }
+                for (int i = 0; i < AnchorCount; i++)
+                    AnchorInfos.Add(new SAnchorInfo(reader));
+
+                for (int i = 0; i < ModelCount; i++)
+                    ModelNodes.Add(new SModelNode(reader));
 
                 SubCharData = new SSubCharData(reader);
+                ComplexDataSet = new SComplexDataSet(reader);
+                EnumDataSet = new SEnumDataSet(reader);
 
-
-                for (int i = 0; i < Channels.Count; i++)
+                // CPASDatabase is a variable-length native structure. Do not guess
+                // its size: retain the entire unparsed suffix if this resource has
+                // animation-parameter nodes. The sample supplied for this pass has
+                // zero parameter nodes, so its following identifiers can be decoded.
+                if (AnimationParameterCount != 0)
                 {
-                    if (Channels[i].PooledName.HasName)
-                        Console.WriteLine($"Channel[{i}] {NamePool.Strings[(int)Channels[i].PooledName.NameID]}");
+                    if (!mayConsumeTrailingOptionalData)
+                        throw new InvalidDataException("CHPR has parameter nodes before another CharacterInfo; PAS database sizing is not implemented yet.");
+
+                    UnparsedParameterTailOffset = reader.Position;
+                    OptionalTailData = ReadRemaining(reader, bodyEnd, "CHPR PAS/optional tail");
+                    UnparsedParameterTail = OptionalTailData;
+                    BuildSkeleton();
+                    return;
                 }
 
-                for (int i = 0; i < ModelNodes.Count; i++)
+                for (int i = 0; i < AnimationCount; i++)
+                    AnimationGuids.Add(IOFileExtension.ReadID(reader));
+
+                for (int i = 0; i < AnimationCount; i++)
+                    LegacyAnimationIds.Add(reader.ReadUInt32());
+
+                HasCollisionPrimData = reader.ReadBoolean();
+                OptionalTailOffset = reader.Position;
+
+                if (OptionalTailOffset < bodyEnd)
                 {
-                    if (ModelNodes[i].Name.HasName)
-                        Console.WriteLine(
-                            $"ModelNode[{i}] {NamePool.Strings[(int)ModelNodes[i].Name.NameID]} {ModelNodes[i].ModelFileGuid}");
+                    if (!mayConsumeTrailingOptionalData)
+                        throw new InvalidDataException("CHPR has variable-length optional CCharInfo data before another CharacterInfo.");
+
+                    OptionalTailData = ReadRemaining(reader, bodyEnd, "CHPR optional CCharInfo data");
                 }
 
-                for (int i = 0; i < Anims.Count; i++)
+                BuildSkeleton();
+            }
+
+            private static byte[] ReadRemaining(FileReader reader, long bodyEnd, string context)
+            {
+                long length = bodyEnd - reader.Position;
+                if (length < 0 || length > int.MaxValue)
+                    throw new InvalidDataException($"{context} has an invalid length: {length} bytes.");
+                byte[] result = reader.ReadBytes((int)length);
+                if (result.Length != length)
+                    throw new EndOfStreamException($"Unexpected end of stream while reading {context}.");
+                return result;
+            }
+
+            private void BuildSkeleton()
+            {
+                Bones.Clear();
+                SkinnedBones.Clear();
+                SkinnedBoneNodeIndices.Clear();
+
+                if (AbsContext?.NodeSet?.NodeIDs == null || RenderContext == null)
+                    return;
+
+                // LegacyIndices are the node IDs paired with LegacyAbsInv matrices.
+                // They are not array indices into SAbsContext.NodeData.
+                var legacyInverseByNodeId = new Dictionary<ushort, Matrix4x4>();
+                int legacyCount = Math.Min(
+                    RenderContext.LegacyIndices?.Length ?? 0,
+                    RenderContext.LegacyAbsoluteInverseMatrices?.Length ?? 0);
+
+                for (int i = 0; i < legacyCount; i++)
+                    legacyInverseByNodeId[RenderContext.LegacyIndices[i]] =
+                        RenderContext.LegacyAbsoluteInverseMatrices[i];
+
+                var bonesByNodeIndex = new Dictionary<int, BoneData>();
+
+                // Preserve legacy matrix order for compatibility with the existing
+                // Remastered model exporter, but resolve parent records by the actual
+                // absolute NodeSet index rather than by the matrix-array index.
+                for (int i = 0; i < RenderContext.LegacyIndices.Length; i++)
                 {
-                    if (Anims[i].BaseInfo.PooledName.HasName)
-                        Console.WriteLine(
-                            $"Anims[{i}]_{Anims[i].BaseInfo.Type} {NamePool.Strings[(int)Anims[i].BaseInfo.PooledName.NameID]}");
-                }
-
-                for (int i = 0; i < SubCharData.SubChars.Count; i++)
-                {
-                    if (SubCharData.SubChars[i].Name.HasName)
-                        Console.WriteLine(
-                            $"SubChars[{i}] {NamePool.Strings[(int)SubCharData.SubChars[i].Name.NameID]}");
-                }
-
-                for (int i = 0; i < renderContext.SkinnedMatrixBoneIDs.Length; i++)
-                {
-                    var boneID = renderContext.SkinnedMatrixBoneIDs[i];
-                    // Find the index where the node ID is located at
-                    var nodeIndex = absContext.NodeSet.FindIndex(boneID);
-
-                    string boneName = NamePool.GetString(absContext.NodeSet.NameSet, nodeIndex);
-                    this.SkinnedBones.Add(boneName);
-                }
-
-                //string boneIDContents = "Bone Building Information: ";
-
-                for (int i = 0; i < renderContext.InverseMatrices.Length; i++)
-                {
-                    // Bone ID
-                    var boneID = renderContext.InverseMatrixBoneIds[i];
-                    // Parent ID
-                    var parentD = absContext.Section5[i].Item1;
-                    // Find the index where the parent ID is located at
-                    var parentIndex = absContext.NodeSet.FindIndex(parentD);
-                    // Find the index where the node ID is located at
-                    var nodeIndex = absContext.NodeSet.FindIndex(boneID);
-
-                    string parentName = "";
-                    if (parentIndex != -1)
-                        parentName = NamePool.GetString(absContext.NodeSet.NameSet, parentIndex);
-
-                    Matrix4x4.Invert(Matrix4x4.Transpose(renderContext.InverseMatrices[i]), out Matrix4x4 worldSpace);
-
-                    Bones.Add(new BoneData()
+                    ushort nodeId = RenderContext.LegacyIndices[i];
+                    int nodeIndex = AbsContext.NodeSet.FindIndex(nodeId);
+                    if (nodeIndex < 0 || nodeIndex >= AbsContext.NodeData.Length ||
+                        !legacyInverseByNodeId.TryGetValue(nodeId, out Matrix4x4 inverseBind))
                     {
-                        Name = NamePool.GetString(absContext.NodeSet.NameSet, nodeIndex),
-                        Parent = parentName,
-                        InverseTransform = renderContext.InverseMatrices[i],
-                        WorldTransform = worldSpace,
-                        LocalTransform = worldSpace, // Adjusted afterward
-                    });
-                }
-
-
-                for (int i = 0; i < Bones.Count; i++)
-                {
-                    // Use parents to bring to local space
-                    if (!string.IsNullOrEmpty(Bones[i].Parent))
-                    {
-                        var parent = Bones.FirstOrDefault(x => x.Name == Bones[i].Parent);
-                        Matrix4x4.Invert(parent.WorldTransform, out Matrix4x4 inverted);
-
-                        Bones[i].LocalTransform = Bones[i].WorldTransform * inverted;
+                        Console.WriteLine($"[CHPR] WARNING: Legacy render matrix {i} references unresolved node 0x{nodeId:X4}.");
+                        continue;
                     }
+
+                    ushort parentId = AbsContext.NodeData[nodeIndex].ParentNodeId;
+                    int parentIndex = parentId == ushort.MaxValue
+                        ? -1
+                        : AbsContext.NodeSet.FindIndex(parentId);
+
+                    string name = NamePool.GetString(AbsContext.NodeSet.NameSet, nodeIndex);
+                    string parentName = parentIndex >= 0
+                        ? NamePool.GetString(AbsContext.NodeSet.NameSet, parentIndex)
+                        : null;
+
+                    bool hasWorld = Matrix4x4.Invert(
+                        Matrix4x4.Transpose(inverseBind), out Matrix4x4 world);
+
+                    var bone = new BoneData
+                    {
+                        NodeID = nodeId,
+                        NodeIndex = nodeIndex,
+                        ParentIndex = parentIndex,
+                        Name = name,
+                        Parent = parentName,
+                        InverseTransform = inverseBind,
+                        WorldTransform = hasWorld ? world : Matrix4x4.Identity,
+                        LocalTransform = hasWorld ? world : Matrix4x4.Identity,
+                        HasInverseBindMatrix = true,
+                        HasWorldTransform = hasWorld
+                    };
+
+                    Bones.Add(bone);
+                    bonesByNodeIndex[nodeIndex] = bone;
                 }
 
-
-                Console.WriteLine($"SAnimContext");
-
-                for (int i = 0; i < animCtxLoadDummy.NodeSet.NodeIDs.Length; i++)
+                foreach (BoneData bone in Bones)
                 {
-                    string name = NamePool.GetString(animCtxLoadDummy.NodeSet.NameSet, i);
-                    var idx = animCtxLoadDummy.NodeSet.GetBoneID(i);
-                    var parentIdx = animCtxLoadDummy.NodeSet.GetBoneParentID(i);
-                    Console.WriteLine($"{idx} {parentIdx} {name}");
+                    if (bone.ParentIndex < 0 ||
+                        !bonesByNodeIndex.TryGetValue(bone.ParentIndex, out BoneData parent) ||
+                        !parent.HasWorldTransform ||
+                        !bone.HasWorldTransform)
+                        continue;
+
+                    if (Matrix4x4.Invert(parent.WorldTransform, out Matrix4x4 inverseParent))
+                        bone.LocalTransform = bone.WorldTransform * inverseParent;
                 }
 
-                Console.WriteLine($"SAbsContext");
-
-                for (int i = 0; i < absContext.NodeSet.NodeIDs.Length; i++)
+                // The modern SRenderContext::mNodes array is the skin palette in
+                // vertex-weight order. Keep one name per entry so CMDL bone indices
+                // continue to address the same palette slots.
+                foreach (ushort nodeId in RenderContext.Nodes)
                 {
-                    string name = NamePool.GetString(absContext.NodeSet.NameSet, i);
-                    var idx = absContext.NodeSet.GetBoneID(i);
-                    var parentIdx = absContext.NodeSet.GetBoneParentID(i);
-                    Console.WriteLine($"{idx} {parentIdx} {name}");
+                    int nodeIndex = AbsContext.NodeSet.FindIndex(nodeId);
+                    string boneName = nodeIndex >= 0
+                        ? NamePool.GetString(AbsContext.NodeSet.NameSet, nodeIndex)
+                        : $"__unresolved_bone_{nodeId:X4}";
+
+                    SkinnedBones.Add(boneName);
+                    SkinnedBoneNodeIndices.Add(nodeIndex);
                 }
             }
         }
 
         public class BoneData
         {
+            public ushort NodeID;
+            public int NodeIndex;
+            public int ParentIndex = -1;
             public string Name;
             public string Parent;
-            public Matrix4x4 InverseTransform;
+            public Matrix4x4 InverseTransform = Matrix4x4.Identity;
             public Matrix4x4 LocalTransform = Matrix4x4.Identity;
             public Matrix4x4 WorldTransform = Matrix4x4.Identity;
+            public bool HasInverseBindMatrix;
+            public bool HasWorldTransform;
+        }
+
+        public class SPoseInfo
+        {
+            public byte Count;
+            public bool HasMovement;
+            public ushort[] Values;
+
+            public SPoseInfo(FileReader reader)
+            {
+                Count = reader.ReadByte();
+                HasMovement = reader.ReadBoolean();
+                Values = new ushort[Count];
+                for (int i = 0; i < Count; i++)
+                    Values[i] = reader.ReadUInt16();
+            }
         }
 
         public class SNodeSet
@@ -229,139 +329,257 @@ namespace RetroStudioPlugin.Files.FileData
 
             public SNodeSet(FileReader reader)
             {
-                ushort numNodes = reader.ReadUInt16();
+                ushort count = reader.ReadUInt16();
                 NameSet = reader.ReadUInt16();
-                NodeIDs = reader.ReadUInt32s(numNodes);
+                NodeIDs = reader.ReadUInt32s(count);
             }
 
-            public int FindIndex(uint id)
+            // Most CCharInfo references store only the low 16-bit node ID.
+            public int FindIndex(uint partialId)
             {
                 for (int i = 0; i < NodeIDs.Length; i++)
-                {
-                    if ((NodeIDs[i] & 0xFFFF) == id)
+                    if ((NodeIDs[i] & 0xFFFF) == (partialId & 0xFFFF))
                         return i;
-                }
-
                 return -1;
             }
 
-            public int GetBoneID(int index)
+            public int FindExactIndex(uint nodeId)
             {
-                return (int)(NodeIDs[index] >> 16) & 0xFFFF;
-                ;
+                for (int i = 0; i < NodeIDs.Length; i++)
+                    if (NodeIDs[i] == nodeId)
+                        return i;
+                return -1;
             }
 
-            public int GetBoneParentID(int index)
-            {
-                return (int)(NodeIDs[index] & 0xFFFF);
-            }
+            public int GetBoneID(int index) => (int)((NodeIDs[index] >> 16) & 0xFFFF);
+            public int GetBoneParentID(int index) => (int)(NodeIDs[index] & 0xFFFF);
+        }
 
+        public class SAnimContextRecord
+        {
+            public short DeclaredSize;
+            public byte[] Data;
+
+            public SAnimContextRecord(short declaredSize, byte[] data)
+            {
+                DeclaredSize = declaredSize;
+                Data = data;
+            }
         }
 
         public class SAnimContext
         {
+            // Native CCharInfo::SAnimContext fields.
+            public byte FragmentCount;
+            public byte TrackCount;
+            public ushort DataSize;
+            public ushort TrackSize;
+            public ushort FragmentSize;
+
+            public byte[] FragmentDescriptors;
+            public byte[] Data;
+            public short[] TrackSizes;
+            public byte[] TrackData;
+            public short[] FragmentSizes;
+            public byte[] FragmentData;
+            public List<SAnimContextRecord> Tracks = new List<SAnimContextRecord>();
+            public List<SAnimContextRecord> Fragments = new List<SAnimContextRecord>();
             public SNodeSet NodeSet;
+
+            private const int NativePointerSize = 8;
 
             public SAnimContext(FileReader reader)
             {
-                /* SAnimContext::Load  */
+                FragmentCount = reader.ReadByte();
+                TrackCount = reader.ReadByte();
+                DataSize = reader.ReadUInt16();
+                TrackSize = reader.ReadUInt16();
+                FragmentSize = reader.ReadUInt16();
 
-                byte num1 = reader.ReadByte();
-                byte num2 = reader.ReadByte();
-                ushort num3 = reader.ReadUInt16();
-                ushort num4 = reader.ReadUInt16();
-                ushort num5 = reader.ReadUInt16();
+                FragmentDescriptors = ReadExact(reader, checked(FragmentCount * 6), "SAnimContext fragments");
+                Data = ReadExact(reader, DataSize, "SAnimContext data");
 
-                /* SAnimContext::ReadIntoMemory */
+                TrackSizes = new short[TrackCount];
+                for (int i = 0; i < TrackCount; i++)
+                    TrackSizes[i] = reader.ReadInt16();
 
-                byte[] section1 = reader.ReadBytes(num1 * 6);
-                byte[] section2 = reader.ReadBytes(num3);
-                ushort[] section3 = reader.ReadUInt16s(num2);
-                byte[] section4 = reader.ReadBytes(num4 - (num2 * 8));
-                ushort[] section5 = reader.ReadUInt16s(num1);
-                byte[] section6 = reader.ReadBytes(num5 - (num1 * 8));
+                int trackDataLength = GetEntryDataLength(TrackSize, TrackCount, "SAnimContext track");
+                TrackData = ReadExact(reader, trackDataLength, "SAnimContext track data");
+                Tracks = SplitEntries(TrackSizes, TrackData, "SAnimContext tracks");
+
+                FragmentSizes = new short[FragmentCount];
+                for (int i = 0; i < FragmentCount; i++)
+                    FragmentSizes[i] = reader.ReadInt16();
+
+                int fragmentDataLength = GetEntryDataLength(FragmentSize, FragmentCount, "SAnimContext fragment");
+                FragmentData = ReadExact(reader, fragmentDataLength, "SAnimContext fragment data");
+                Fragments = SplitEntries(FragmentSizes, FragmentData, "SAnimContext fragments");
+
                 NodeSet = new SNodeSet(reader);
             }
+
+            private static int GetEntryDataLength(ushort totalSize, int count, string context)
+            {
+                int length = totalSize - checked(count * NativePointerSize);
+                if (length < 0)
+                    throw new InvalidDataException($"{context} table size is smaller than its native pointer table.");
+                return length;
+            }
+
+            private static List<SAnimContextRecord> SplitEntries(short[] sizes, byte[] bytes, string context)
+            {
+                var result = new List<SAnimContextRecord>(sizes.Length);
+                int expected = 0;
+                foreach (short size in sizes)
+                {
+                    if (size < 0)
+                        throw new InvalidDataException($"{context} contains a negative entry size ({size}).");
+                    expected = checked(expected + size + 8);
+                }
+
+                if (expected != bytes.Length)
+                    throw new InvalidDataException($"{context} payload length mismatch: entries require {expected} bytes, found {bytes.Length}.");
+
+                int offset = 0;
+                foreach (short size in sizes)
+                {
+                    int length = checked(size + 8);
+                    byte[] record = new byte[length];
+                    Buffer.BlockCopy(bytes, offset, record, 0, length);
+                    result.Add(new SAnimContextRecord(size, record));
+                    offset += length;
+                }
+
+                return result;
+            }
+
+            private static byte[] ReadExact(FileReader reader, int count, string context)
+            {
+                if (count < 0)
+                    throw new InvalidDataException($"{context} has a negative byte count.");
+                byte[] bytes = reader.ReadBytes(count);
+                if (bytes.Length != count)
+                    throw new EndOfStreamException($"Unexpected end of stream while reading {context}.");
+                return bytes;
+            }
+        }
+
+        public class SAbsNodeData
+        {
+            public ushort ParentNodeId;
+            public ushort Unknown;
         }
 
         public class SAbsContext
         {
+            public byte FragmentCount;
+            public ushort NodeCount;
+            public ushort DataSize;
+            public ushort ExtraSize;
+            public ushort AuxSize;
+
+            public byte[] FragmentDescriptors;
+            public byte[] Data;
+            public byte[] ExtraData;
+            public byte[] AuxData;
             public SNodeSet NodeSet;
-
-            public byte[] section1;
-            public byte[] section2;
-            public byte[] section3;
-            public byte[] section4;
-
+            public SAbsNodeData[] NodeData;
             public (ushort, ushort)[] Section5;
-
-            public byte num1;
-            public ushort num2;
-            public ushort num3;
-            public ushort num4;
-            public ushort num5;
+            public byte Index;
 
             public SAbsContext(FileReader reader)
             {
-                /* SAbsContext::Load  */
+                FragmentCount = reader.ReadByte();
+                NodeCount = reader.ReadUInt16();
+                DataSize = reader.ReadUInt16();
+                ExtraSize = reader.ReadUInt16();
+                AuxSize = reader.ReadUInt16();
 
-                num1 = reader.ReadByte();
-                num2 = reader.ReadUInt16();
-                num3 = reader.ReadUInt16();
-                num4 = reader.ReadUInt16();
-                num5 = reader.ReadUInt16();
-
-                /* SAbsContext::ReadIntoMemory */
-
-                section1 = reader.ReadBytes(num1 * 6);
-                section2 = reader.ReadBytes(num3);
-                section3 = reader.ReadBytes(num4);
-                section4 = reader.ReadBytes(num5);
+                FragmentDescriptors = ReadExact(reader, checked(FragmentCount * 6), "SAbsContext fragments");
+                Data = ReadExact(reader, DataSize, "SAbsContext data");
+                ExtraData = ReadExact(reader, ExtraSize, "SAbsContext extra data");
+                AuxData = ReadExact(reader, AuxSize, "SAbsContext auxiliary data");
 
                 NodeSet = new SNodeSet(reader);
+                NodeData = new SAbsNodeData[NodeCount];
+                Section5 = new (ushort, ushort)[NodeCount];
 
-                Section5 = new (ushort, ushort)[num2];
-                for (int i = 0; i < Section5.Length; i++)
-                    Section5[i] = (reader.ReadUInt16(), reader.ReadUInt16());
+                for (int i = 0; i < NodeCount; i++)
+                {
+                    ushort parentId = reader.ReadUInt16();
+                    ushort unknown = reader.ReadUInt16();
+                    NodeData[i] = new SAbsNodeData
+                    {
+                        ParentNodeId = parentId,
+                        Unknown = unknown
+                    };
+                    Section5[i] = (parentId, unknown);
+                }
 
-                byte unk6 = reader.ReadByte();
+                Index = reader.ReadByte();
+
+                if (NodeSet.NodeIDs.Length != NodeCount)
+                    throw new InvalidDataException($"SAbsContext node count ({NodeCount}) does not match its NodeSet ({NodeSet.NodeIDs.Length}).");
+            }
+
+            private static byte[] ReadExact(FileReader reader, int count, string context)
+            {
+                byte[] bytes = reader.ReadBytes(count);
+                if (bytes.Length != count)
+                    throw new EndOfStreamException($"Unexpected end of stream while reading {context}.");
+                return bytes;
             }
         }
 
         public class SRenderContext
         {
-            public Matrix4x4[] InverseMatrices; // DO NOT USE
-            public Matrix4x4[] SkinnedInverseMatrices;
+            // Native CCharInfo::SRenderContext layout.
+            public ushort NodeCount;
+            public ushort RemapCount;
+            public ushort IndexCount;
+            public ushort LegacyCount;
+            public int DataSize;
 
-            public ushort[] SkinnedMatrixBoneIDs;
-            public ushort[] InverseMatrixBoneIds; // DO NOT USE
+            public ushort[] Nodes;
+            public ushort[] Remap;
+            public ushort[] Indices;
+            public ushort[] LegacyIndices;
+            public Matrix4x4[] Transforms;
+            public Matrix4x4[] LegacyAbsoluteInverseMatrices;
+            public byte[] Data;
 
-            public ushort[] section2;
-            public ushort[] section3;
-            public byte[] section4;
-
-            public ushort num1;
-            public ushort num2;
-            public ushort num3;
-            public ushort num4;
-            public uint num5;
+            // Compatibility aliases for the original Remastered reader/exporter.
+            public ushort[] SkinnedMatrixBoneIDs => Nodes;
+            public ushort[] InverseMatrixBoneIds => LegacyIndices;
+            public ushort[] section2 => Remap;
+            public ushort[] section3 => Indices;
+            public byte[] section4 => Data;
+            public Matrix4x4[] SkinnedInverseMatrices => Transforms;
+            public Matrix4x4[] InverseMatrices => LegacyAbsoluteInverseMatrices;
 
             public SRenderContext(FileReader reader)
             {
-                num1 = reader.ReadUInt16();
-                num2 = reader.ReadUInt16();
-                num3 = reader.ReadUInt16();
-                num4 = reader.ReadUInt16();
-                num5 = reader.ReadUInt32();
+                NodeCount = reader.ReadUInt16();
+                RemapCount = reader.ReadUInt16();
+                IndexCount = reader.ReadUInt16();
+                LegacyCount = reader.ReadUInt16();
+                DataSize = reader.ReadInt32();
 
-                SkinnedMatrixBoneIDs = reader.ReadUInt16s((int)num1);
-                section2 = reader.ReadUInt16s((int)num2);
-                section3 = reader.ReadUInt16s((int)num3);
-                InverseMatrixBoneIds = reader.ReadUInt16s((int)num4);
+                if (DataSize < 0)
+                    throw new InvalidDataException($"SRenderContext has a negative data size: {DataSize}.");
 
-                SkinnedInverseMatrices = reader.ReadMatrix3x4s(num1 + 1);
-                InverseMatrices = reader.ReadMatrix3x4s(num4);
-                section4 = reader.ReadBytes((int)num5);
+                Nodes = reader.ReadUInt16s(NodeCount);
+                Remap = reader.ReadUInt16s(RemapCount);
+                Indices = reader.ReadUInt16s(IndexCount);
+                LegacyIndices = reader.ReadUInt16s(LegacyCount);
+
+                // mTransforms has one extra entry used by native render/bounds code.
+                Transforms = reader.ReadMatrix3x4s(NodeCount + 1);
+                LegacyAbsoluteInverseMatrices = reader.ReadMatrix3x4s(LegacyCount);
+
+                Data = reader.ReadBytes(DataSize);
+                if (Data.Length != DataSize)
+                    throw new EndOfStreamException("Unexpected end of stream while reading SRenderContext data.");
             }
         }
 
@@ -400,13 +618,17 @@ namespace RetroStudioPlugin.Files.FileData
         public class SConstPool
         {
             public ushort Unknown1;
+            public uint[] RawValues;
             public float[] Unknowns2;
 
             public SConstPool(FileReader reader)
             {
                 Unknown1 = reader.ReadUInt16();
                 ushort count = reader.ReadUInt16();
-                Unknowns2 = reader.ReadSingles(count);
+                RawValues = reader.ReadUInt32s(count);
+                Unknowns2 = new float[count];
+                for (int i = 0; i < count; i++)
+                    Unknowns2[i] = BitConverter.Int32BitsToSingle(unchecked((int)RawValues[i]));
             }
         }
 
@@ -698,33 +920,104 @@ namespace RetroStudioPlugin.Files.FileData
         {
             public CPooledName Name;
             public CObjectId Guid;
+            public byte ComplexVariableCount;
+            public byte[] Data;
+            public byte[] ComplexVariables;
+            public int SerializedSize;
 
-            public byte[] Unk1;
-            public byte[] Unk2;
-
-            public SSubChar(FileReader reader, uint size)
+            public SSubChar(FileReader reader, int size)
             {
+                if (size < 0)
+                    throw new InvalidDataException($"Invalid CHPR subcharacter size: {size}.");
+
+                SerializedSize = size;
                 Name = new CPooledName(reader);
                 Guid = IOFileExtension.ReadID(reader);
-                byte num = reader.ReadByte();
-                // total bytes = size
-                Unk1 = reader.ReadBytes((int)(num * -12 + size));
-                Unk2 = reader.ReadBytes((int)(num * 12));
+                ComplexVariableCount = reader.ReadByte();
+
+                int variableBytes = checked(ComplexVariableCount * 12);
+                int dataBytes = size - variableBytes;
+                if (dataBytes < 0)
+                    throw new InvalidDataException("CHPR subcharacter variable table exceeds its declared size.");
+
+                Data = reader.ReadBytes(dataBytes);
+                if (Data.Length != dataBytes)
+                    throw new EndOfStreamException("Unexpected end of stream in CHPR subcharacter data.");
+
+                ComplexVariables = reader.ReadBytes(variableBytes);
+                if (ComplexVariables.Length != variableBytes)
+                    throw new EndOfStreamException("Unexpected end of stream in CHPR subcharacter variables.");
             }
         }
 
         public class SSubCharData
         {
-            public uint[] DataSizes;
+            public int[] DataSizes;
+            public short DefaultIndex;
             public List<SSubChar> SubChars = new List<SSubChar>();
 
             public SSubCharData(FileReader reader)
             {
-                ushort numSub = reader.ReadUInt16();
-                DataSizes = reader.ReadUInt32s((int)numSub);
-                reader.ReadUInt16();
-                for (int i = 0; i < numSub; i++)
+                ushort count = reader.ReadUInt16();
+                DataSizes = new int[count];
+                for (int i = 0; i < count; i++)
+                    DataSizes[i] = reader.ReadInt32();
+
+                DefaultIndex = reader.ReadInt16();
+                if (DefaultIndex < -1 || DefaultIndex >= count)
+                    throw new InvalidDataException($"CHPR default subcharacter index {DefaultIndex} is outside the subcharacter table.");
+
+                for (int i = 0; i < count; i++)
                     SubChars.Add(new SSubChar(reader, DataSizes[i]));
+            }
+        }
+
+        public class SComplexDataSet
+        {
+            public short Count;
+            public ushort DataSize;
+            public List<(ushort Id, ushort Offset)> Entries = new List<(ushort, ushort)>();
+            public byte[] Data;
+
+            public SComplexDataSet(FileReader reader)
+            {
+                Count = reader.ReadInt16();
+                DataSize = reader.ReadUInt16();
+                if (Count < 0)
+                    throw new InvalidDataException($"Negative CHPR complex-data entry count: {Count}.");
+
+                for (int i = 0; i < Count; i++)
+                    Entries.Add((reader.ReadUInt16(), reader.ReadUInt16()));
+
+                Data = reader.ReadBytes(DataSize);
+                if (Data.Length != DataSize)
+                    throw new EndOfStreamException("Unexpected end of stream in CHPR complex data.");
+            }
+        }
+
+        public class SEnumDataSet
+        {
+            public int Count;
+            public int DataSize;
+            public List<(uint Id, uint Offset)> Entries = new List<(uint, uint)>();
+            public byte[] Data;
+
+            public SEnumDataSet(FileReader reader)
+            {
+                Count = reader.ReadInt32();
+                DataSize = reader.ReadInt32();
+                if (Count < 0 || DataSize < 0)
+                    throw new InvalidDataException($"Invalid CHPR enum-data dimensions: {Count} entries, {DataSize} bytes.");
+
+                if (Count > 0x100000 || DataSize > 0x10000000)
+                    throw new InvalidDataException("CHPR enum-data dimensions exceed safety limits.");
+
+                for (int i = 0; i < Count; i++)
+                    Entries.Add((reader.ReadUInt32(), reader.ReadUInt32()));
+
+                Data = reader.ReadBytes(DataSize);
+                if (Data.Length != DataSize)
+                    throw new EndOfStreamException("Unexpected end of stream in CHPR enum data.");
             }
         }
 
@@ -757,40 +1050,55 @@ namespace RetroStudioPlugin.Files.FileData
             public List<HashList> HashLists = new List<HashList>();
 
             public uint[] StringGroupCounts;
+            public uint[] NameHashCounts;
+            public uint TotalStringCount;
 
             public NamePool(FileReader reader)
             {
-                // String list
                 uint stringTableSize = reader.ReadUInt32();
-                var pos = reader.Position;
-                while (reader.BaseStream.Position < pos + stringTableSize)
+                if (stringTableSize > int.MaxValue)
+                    throw new InvalidDataException($"CHPR name string table is too large: {stringTableSize} bytes.");
+
+                long stringTableEnd = checked(reader.Position + stringTableSize);
+                while (reader.Position < stringTableEnd)
                 {
-                    Strings.Add(reader.ReadStringZeroTerminated());
+                    string value = reader.ReadStringZeroTerminated();
+                    if (reader.Position > stringTableEnd)
+                        throw new InvalidDataException("CHPR name string extends beyond its declared string table.");
+                    Strings.Add(value);
                 }
 
-                reader.SeekBegin(pos + stringTableSize);
+                if (reader.Position != stringTableEnd)
+                    throw new InvalidDataException("CHPR name string table was not consumed exactly.");
 
                 ushort groupCount = reader.ReadUInt16();
                 ushort hashCount = reader.ReadUInt16();
                 StringGroupCounts = reader.ReadUInt32s(groupCount);
-                uint[] nameHashCounts = reader.ReadUInt32s(hashCount);
-                uint numTotalStrings = reader.ReadUInt32();
+                NameHashCounts = reader.ReadUInt32s(hashCount);
+                TotalStringCount = reader.ReadUInt32();
 
                 for (int i = 0; i < hashCount; i++)
                     HashLists.Add(new HashList(reader));
+
+                if (TotalStringCount != Strings.Count)
+                    Console.WriteLine($"[CHPR] WARNING: NamePool declares {TotalStringCount} strings but contains {Strings.Count}.");
             }
 
             public string GetString(int set, int index)
             {
-                var stringIdx = HashLists[set].StringIDs[index];
-                return this.Strings[(int)stringIdx];
+                if (set < 0 || set >= HashLists.Count ||
+                    index < 0 || index >= HashLists[set].StringIDs.Length)
+                    return string.Empty;
+
+                uint stringIndex = HashLists[set].StringIDs[index];
+                return stringIndex < Strings.Count ? Strings[(int)stringIndex] : string.Empty;
             }
 
             public string GetString(CPooledName name)
             {
-                if (name.HasName)
-                    return this.Strings[(int)name.NameID];
-                return "";
+                if (name == null || !name.HasName || name.NameID >= Strings.Count)
+                    return string.Empty;
+                return Strings[(int)name.NameID];
             }
         }
 
@@ -802,6 +1110,8 @@ namespace RetroStudioPlugin.Files.FileData
             public HashList(FileReader reader)
             {
                 uint count = reader.ReadUInt32();
+                if (count > 0x100000)
+                    throw new InvalidDataException($"Unreasonable CHPR name-hash count: {count}.");
                 Hashes = reader.ReadUInt32s((int)count);
                 StringIDs = reader.ReadUInt32s((int)count);
             }
