@@ -12,6 +12,7 @@ using RetroStudioPlugin.Files.FileData;
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Text;
@@ -23,6 +24,123 @@ namespace EvilWithin2Tool
 {
     public class CMDLExporter
     {
+        /// <summary>
+        /// Exports a mesh-free glTF containing the shared CHPR skeleton. This is
+        /// the target that a later animation exporter can populate with clips.
+        /// </summary>
+        public static void ExportRig(string path, CHPR charProject)
+        {
+            if (charProject == null || charProject.CharacterInfos.Count == 0)
+                throw new ArgumentException("Cannot export a shared rig without CHPR CharacterInfo.", nameof(charProject));
+            if (string.IsNullOrWhiteSpace(path))
+                throw new ArgumentException("A shared-rig output path is required.", nameof(path));
+
+            CHPR.CharacterInfo characterInfo = charProject.CharacterInfos[0];
+            IOScene scene = new IOScene();
+            IOModel model = new IOModel();
+            scene.Models.Add(model);
+
+            List<IOBone> bones = BuildBones(characterInfo);
+            foreach (IOBone bone in bones)
+            {
+                if (bone.Parent == null)
+                    model.Skeleton.RootBones.Add(bone);
+            }
+
+            string outputFile = path.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase) ? path : path + ".gltf";
+            string outputDirectory = Path.GetDirectoryName(Path.GetFullPath(outputFile));
+            if (!string.IsNullOrEmpty(outputDirectory))
+                Directory.CreateDirectory(outputDirectory);
+
+            IOManager.ExportScene(scene, outputFile, new ExportSettings
+            {
+                Optimize = false
+            });
+            Console.WriteLine($"[CHPR] Shared rig exported: {outputFile} (nodes={bones.Count}).");
+        }
+
+        private static List<IOBone> BuildBones(CHPR.CharacterInfo characterInfo)
+        {
+            var bones = new List<IOBone>(characterInfo.Bones.Count);
+            foreach (CHPR.BoneData bone in characterInfo.Bones)
+            {
+                if (!Matrix4x4.Decompose(bone.LocalTransform, out Vector3 scale,
+                        out Quaternion rotation, out Vector3 translation))
+                {
+                    scale = Vector3.One;
+                    rotation = Quaternion.Identity;
+                    translation = Vector3.Zero;
+                }
+
+                bones.Add(new IOBone
+                {
+                    Name = bone.Name,
+                    Rotation = rotation,
+                    Scale = scale,
+                    Translation = translation
+                });
+            }
+
+            var firstBoneByName = new Dictionary<string, IOBone>(StringComparer.Ordinal);
+            foreach (IOBone bone in bones)
+            {
+                if (bone.Name != null && !firstBoneByName.ContainsKey(bone.Name))
+                    firstBoneByName.Add(bone.Name, bone);
+            }
+
+            for (int i = 0; i < bones.Count; i++)
+            {
+                string parentName = characterInfo.Bones[i].Parent;
+                if (parentName == null)
+                    continue;
+
+                if (firstBoneByName.TryGetValue(parentName, out IOBone parent) &&
+                    !ReferenceEquals(parent, bones[i]))
+                    parent.AddChild(bones[i]);
+            }
+
+            // The absolute skeleton may omit root.move even though CompStream
+            // targets it by name. Add it only when AnimContext confirms it exists.
+            if (!firstBoneByName.ContainsKey("root.move") &&
+                HasAnimationNodeName(characterInfo, "root.move"))
+            {
+                IOBone rootMove = new IOBone
+                {
+                    Name = "root.move",
+                    Rotation = Quaternion.Identity,
+                    Scale = Vector3.One,
+                    Translation = Vector3.Zero
+                };
+
+                List<IOBone> existingRoots = bones
+                    .Where(bone => bone.Parent == null)
+                    .ToList();
+                foreach (IOBone root in existingRoots)
+                    rootMove.AddChild(root);
+
+                bones.Insert(0, rootMove);
+                Console.WriteLine($"[CHPR] Added synthetic root.move above {existingRoots.Count} rig root(s).");
+            }
+
+            return bones;
+        }
+
+        private static bool HasAnimationNodeName(CHPR.CharacterInfo characterInfo, string targetName)
+        {
+            CHPR.SNodeSet nodeSet = characterInfo?.AnimContext?.NodeSet;
+            if (nodeSet?.NodeIDs == null || characterInfo.NamePool == null)
+                return false;
+
+            for (int i = 0; i < nodeSet.NodeIDs.Length; i++)
+            {
+                string nodeName = characterInfo.NamePool.GetString(nodeSet.NameSet, i);
+                if (string.Equals(nodeName, targetName, StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
+        }
+
         public static void Export(CMDL cmdl, string path, CHPR charProject = null, bool saveLODs = false)
         {
             IOScene ioscene = new IOScene();
@@ -41,36 +159,14 @@ namespace EvilWithin2Tool
             }
             ioscene.Materials.AddRange(materials);
 
-            if (charProject != null)
+            if (charProject != null && charProject.CharacterInfos.Count > 0)
             {
-                List<IOBone> iobones = new List<IOBone>();
-                foreach (var bone in charProject.CharacterInfos[0].Bones)
+                List<IOBone> iobones = BuildBones(charProject.CharacterInfos[0]);
+                foreach (IOBone iobone in iobones)
                 {
-                    Matrix4x4.Decompose(bone.LocalTransform,
-                        out Vector3 scale,
-                        out Quaternion rotation,
-                        out Vector3 translation);
-
-                    iobones.Add(new IOBone()
-                    {
-                        Name = bone.Name,
-                        Rotation = rotation,
-                        Scale = scale,
-                        Translation = translation,
-                    });
-                }
-                for (int i = 0; i < iobones.Count; i++)
-                {
-                    var parentName = charProject.CharacterInfos[0].Bones[i].Parent;
-
-                    var ioparent = iobones.FirstOrDefault(x => x.Name == parentName);
-                    if (ioparent != null)
-                        ioparent.AddChild(iobones[i]);
-                }
-
-                foreach (var iobone in iobones)
                     if (iobone.Parent == null)
                         iomodel.Skeleton.RootBones.Add(iobone);
+                }
             }
             else
             {
