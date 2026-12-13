@@ -166,39 +166,83 @@ namespace MetroidPrimeRemasterModelDumper
         {
             CHPR chpr = new CHPR(stream);
 
+            string pakFolder = Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath);
+            string projectName = "CHPR_" + fileInfo.AssetEntry.FileID;
+            string projectFolder = Path.Combine(pakFolder, projectName);
+            Directory.CreateDirectory(projectFolder);
+
+            int totalModels = chpr.CharacterInfos.Sum(info => info.ModelNodes.Count);
+            int processedModels = 0;
+            int exportedModels = 0;
+            int skippedModels = 0;
+
             foreach (var charInfo in chpr.CharacterInfos)
             {
+                string subCharacterFolder = "NoDefaultSubChar";
+                int defaultIndex = charInfo.SubCharData?.DefaultIndex ?? -1;
+                if (defaultIndex >= 0 && defaultIndex < charInfo.SubCharData.SubChars.Count)
+                {
+                    string selectedName = charInfo.NamePool.GetString(
+                        charInfo.SubCharData.SubChars[defaultIndex].Name);
+                    if (!string.IsNullOrWhiteSpace(selectedName))
+                        subCharacterFolder = selectedName;
+                }
+
                 foreach (var model in charInfo.ModelNodes)
                 {
+                    processedModels++;
+                    string modelGuid = model.ModelFileGuid.ToString();
+                    string modelName = charInfo.NamePool.GetString(model.Name);
+
                     try
                     {
-                        FileEntry file = SearchForFile(model.ModelFileGuid.ToString());
+                        FileEntry file = SearchForFile(modelGuid);
+                        if (file?.FileData == null || file.AssetEntry == null)
+                        {
+                            skippedModels++;
+                            Console.WriteLine($"[CHPR] Model {processedModels}/{totalModels} could not be located: name=\"{modelName}\", asset={modelGuid}; skipping.");
+                            continue;
+                        }
 
-                        // sub name
-                        string folder = charInfo.NamePool.GetString(chpr.CharacterInfos[0].SubCharData.SubChars[0].Name);
-
-                        // Add pak folder name onto it
-                        folder = Path.Combine(Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath), folder,
+                        string folder = Path.Combine(
+                            projectFolder,
+                            subCharacterFolder,
                             file.AssetEntry.FileID.ToString());
-
-                        //Console.WriteLine(model.ModelFileGuid.ToString());
-
-                        if (!Directory.Exists(folder))
-                            Directory.CreateDirectory(folder);
+                        Directory.CreateDirectory(folder);
 
                         var cmdl = new CMDL(file.FileData);
-                        string modelName = charInfo.NamePool.GetString(model.Name);
+                        string outputName = string.IsNullOrWhiteSpace(modelName)
+                            ? file.AssetEntry.FileID.ToString()
+                            : modelName;
+                        string outputPath = Path.Combine(folder, outputName);
 
-                        string path = Path.Combine(folder, modelName + ".gltf");
-                        CMDLExporter.Export(cmdl, path, chpr, saveLODs);
+                        CMDLExporter.Export(cmdl, outputPath, chpr, saveLODs);
+                        exportedModels++;
+                        Console.WriteLine($"[CHPR] Exported model {processedModels}/{totalModels}: {modelName} ({modelGuid}).");
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        break;
+                        skippedModels++;
+                        Console.WriteLine($"[CHPR] Model {processedModels}/{totalModels} failed; continuing with remaining references. name=\"{modelName}\", asset={modelGuid}; {ex.GetType().Name}: {ex.Message}");
                     }
-                    
                 }
             }
+
+            if (chpr.CharacterInfos.Count > 0)
+            {
+                string sharedRigPath = Path.Combine(projectFolder, projectName + "_Animations");
+                try
+                {
+                    CMDLExporter.ExportRig(sharedRigPath, chpr);
+                    Console.WriteLine("[CHPR] Shared rig exported. Animation tracks are not yet attached to this glTF.");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[CHPR] Shared rig export failed without invalidating model exports: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            Console.WriteLine($"[CHPR] Character project extraction finished: exported={exportedModels}, skipped/failed={skippedModels}, total references={totalModels}.");
         }
 
         static void ExtractTXTR(Stream stream, FileEntry Entry, PAK pak)
