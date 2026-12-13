@@ -176,8 +176,12 @@ namespace MetroidPrimeRemasterModelDumper
             int exportedModels = 0;
             int skippedModels = 0;
 
-            foreach (var charInfo in chpr.CharacterInfos)
+            for (int characterInfoIndex = 0; characterInfoIndex < chpr.CharacterInfos.Count; characterInfoIndex++)
             {
+                var charInfo = chpr.CharacterInfos[characterInfoIndex];
+                string characterInfoFolder = chpr.CharacterInfos.Count > 1
+                    ? $"CharacterInfo_{characterInfoIndex:D2}"
+                    : string.Empty;
                 string subCharacterFolder = "NoDefaultSubChar";
                 int defaultIndex = charInfo.SubCharData?.DefaultIndex ?? -1;
                 if (defaultIndex >= 0 && defaultIndex < charInfo.SubCharData.SubChars.Count)
@@ -204,10 +208,9 @@ namespace MetroidPrimeRemasterModelDumper
                             continue;
                         }
 
-                        string folder = Path.Combine(
-                            projectFolder,
-                            subCharacterFolder,
-                            file.AssetEntry.FileID.ToString());
+                        string folder = string.IsNullOrEmpty(characterInfoFolder)
+                            ? Path.Combine(projectFolder, subCharacterFolder, file.AssetEntry.FileID.ToString())
+                            : Path.Combine(projectFolder, characterInfoFolder, subCharacterFolder, file.AssetEntry.FileID.ToString());
                         Directory.CreateDirectory(folder);
 
                         var cmdl = new CMDL(file.FileData);
@@ -216,7 +219,7 @@ namespace MetroidPrimeRemasterModelDumper
                             : modelName;
                         string outputPath = Path.Combine(folder, outputName);
 
-                        CMDLExporter.Export(cmdl, outputPath, chpr, saveLODs);
+                        CMDLExporter.Export(cmdl, outputPath, chpr, saveLODs, characterInfoIndex);
                         exportedModels++;
                         Console.WriteLine($"[CHPR] Exported model {processedModels}/{totalModels}: {modelName} ({modelGuid}).");
                     }
@@ -228,21 +231,24 @@ namespace MetroidPrimeRemasterModelDumper
                 }
             }
 
-            if (chpr.CharacterInfos.Count > 0)
+            for (int characterInfoIndex = 0; characterInfoIndex < chpr.CharacterInfos.Count; characterInfoIndex++)
             {
-                string sharedRigPath = Path.Combine(projectFolder, projectName + "_Animations");
+                string animationSuffix = chpr.CharacterInfos.Count > 1
+                    ? $"_CharacterInfo_{characterInfoIndex:D2}"
+                    : string.Empty;
+                string sharedRigPath = Path.Combine(projectFolder, projectName + "_Animations" + animationSuffix);
                 try
                 {
-                    CMDLExporter.ExportRig(sharedRigPath, chpr);
+                    CMDLExporter.ExportRig(sharedRigPath, chpr, characterInfoIndex);
                     bool appended = CHPRAnimationExporter.AppendToGltf(
-                        sharedRigPath + ".gltf", chpr, out string animationReport);
+                        sharedRigPath + ".gltf", chpr, characterInfoIndex, out string animationReport);
                     Console.WriteLine("[CHPR] Shared animation export: " + animationReport);
                     if (!appended)
-                        Console.WriteLine("[CHPR] Shared rig was written, but no animation clips produced glTF channels.");
+                        Console.WriteLine("[CHPR] Shared rig was written, but this CharacterInfo produced no CompStream skeletal glTF channels.");
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[CHPR] Shared rig export failed without invalidating model exports: {ex.GetType().Name}: {ex.Message}");
+                    Console.WriteLine($"[CHPR] Shared rig export failed for CharacterInfo {characterInfoIndex} without invalidating model exports: {ex.GetType().Name}: {ex.Message}");
                 }
             }
 
