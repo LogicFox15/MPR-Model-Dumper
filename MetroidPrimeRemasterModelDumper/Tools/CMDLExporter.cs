@@ -28,14 +28,16 @@ namespace EvilWithin2Tool
         /// Exports a mesh-free glTF containing the shared CHPR skeleton. This is
         /// the target that a later animation exporter can populate with clips.
         /// </summary>
-        public static void ExportRig(string path, CHPR charProject)
+        public static void ExportRig(string path, CHPR charProject, int characterInfoIndex = 0)
         {
             if (charProject == null || charProject.CharacterInfos.Count == 0)
                 throw new ArgumentException("Cannot export a shared rig without CHPR CharacterInfo.", nameof(charProject));
             if (string.IsNullOrWhiteSpace(path))
                 throw new ArgumentException("A shared-rig output path is required.", nameof(path));
+            if (characterInfoIndex < 0 || characterInfoIndex >= charProject.CharacterInfos.Count)
+                throw new ArgumentOutOfRangeException(nameof(characterInfoIndex));
 
-            CHPR.CharacterInfo characterInfo = charProject.CharacterInfos[0];
+            CHPR.CharacterInfo characterInfo = charProject.CharacterInfos[characterInfoIndex];
             IOScene scene = new IOScene();
             IOModel model = new IOModel();
             scene.Models.Add(model);
@@ -141,12 +143,20 @@ namespace EvilWithin2Tool
             return false;
         }
 
-        public static void Export(CMDL cmdl, string path, CHPR charProject = null, bool saveLODs = false)
+        public static void Export(CMDL cmdl, string path, CHPR charProject = null, bool saveLODs = false, int characterInfoIndex = 0)
         {
             IOScene ioscene = new IOScene();
 
             IOModel iomodel = new IOModel();
             ioscene.Models.Add(iomodel);
+
+            CHPR.CharacterInfo characterInfo = null;
+            if (charProject != null)
+            {
+                if (characterInfoIndex < 0 || characterInfoIndex >= charProject.CharacterInfos.Count)
+                    throw new ArgumentOutOfRangeException(nameof(characterInfoIndex));
+                characterInfo = charProject.CharacterInfos[characterInfoIndex];
+            }
 
             List<IOMaterial> materials = new List<IOMaterial>();
             foreach (var mat in cmdl.Materials)
@@ -159,9 +169,9 @@ namespace EvilWithin2Tool
             }
             ioscene.Materials.AddRange(materials);
 
-            if (charProject != null && charProject.CharacterInfos.Count > 0)
+            if (characterInfo != null)
             {
-                List<IOBone> iobones = BuildBones(charProject.CharacterInfos[0]);
+                List<IOBone> iobones = BuildBones(characterInfo);
                 foreach (IOBone iobone in iobones)
                 {
                     if (iobone.Parent == null)
@@ -241,11 +251,13 @@ namespace EvilWithin2Tool
 
                     for (int j = 0; j < 4; j++)
                     {
-                        if (vert.BoneWeights[j] == 0 || charProject == null)
+                        if (vert.BoneWeights[j] == 0 || characterInfo == null)
                             continue;
 
                         var boneIdx = (int)vert.BoneIndices[j];
-                        var boneName = charProject.CharacterInfos[0].SkinnedBones[boneIdx];
+                        if (boneIdx < 0 || boneIdx >= characterInfo.SkinnedBones.Count)
+                            throw new InvalidDataException($"CMDL vertex bone palette index {boneIdx} is outside CharacterInfo {characterInfoIndex}'s {characterInfo.SkinnedBones.Count}-entry skin palette.");
+                        var boneName = characterInfo.SkinnedBones[boneIdx];
 
                         iovertex.Envelope.Weights.Add(new IOBoneWeight()
                         {
