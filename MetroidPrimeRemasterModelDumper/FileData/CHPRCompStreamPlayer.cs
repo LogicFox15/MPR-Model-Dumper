@@ -103,7 +103,9 @@ namespace DKCTF
                 for (int s = 0; s < clip.Streams.Count; s++)
                 {
                     StreamInfo stream = clip.Streams[s];
-                    float streamTime = Math.Max(0.0f, Math.Min(clipFrameTime * stream.RateMultiplier, stream.LastFrame));
+                    // Native mWidth contributes to mFrameBits; it is not a stream time multiplier.
+                    // All streams are sampled on the same authored clip-frame timeline.
+                    float streamTime = Math.Max(0.0f, Math.Min(clipFrameTime, stream.LastFrame));
                     SeekStream(s, (int)Math.Floor(streamTime));
 
                     float[] pool = overridePool ?? ResolvePool(stream.ConstantPoolIndex, constantPools);
@@ -178,7 +180,7 @@ namespace DKCTF
                 StreamInfo stream = clip.Streams[streamIndex];
                 currentFrame[streamIndex]++;
                 var bits = new LsbBitReader(clip.RawCompStream, stream.BitstreamOffset, bitPositions[streamIndex]);
-                int updateCount = checked((int)bits.Read(stream.ChangedChannelCountBits));
+                int updateCount = checked((int)bits.Read(stream.UnknownNibble));
 
                 if (updateCount != 0)
                 {
