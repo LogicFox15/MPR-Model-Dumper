@@ -28,6 +28,7 @@ namespace RetroStudioPlugin.Files.FileData
             public int CharacterInfoIndex;
             public int AnimationIndex;
             public CHPR.SBaseInfo.AnimType? AnimationType;
+            public bool IsAdditive;
             public string UnsupportedReason;
             public uint OutputSlot;
             public uint Offset;
@@ -91,6 +92,7 @@ namespace RetroStudioPlugin.Files.FileData
                         CharacterInfoIndex = characterIndex,
                         AnimationIndex = animationIndex,
                         AnimationType = animation.BaseInfo?.Type,
+                        IsAdditive = animation.BaseInfo?.IsAdditive ?? false,
                         OutputSlot = (uint)(animation.BaseInfo != null ? animation.BaseInfo.Index : animationIndex),
                         Offset = (uint)animationIndex,
                         Animation = animation,
@@ -727,17 +729,22 @@ namespace RetroStudioPlugin.Files.FileData
         public class SBaseInfo
         {
             public AnimType Type;
+            // Native CAnim::SBaseInfo::mFlags.
             public byte Unk1;
-
             public ushort Index;
+            public short AnimationId;
 
+            // Native CAnim::SBaseInfo flags, serialized as individual booleans.
             public byte Unk3;
-
+            public bool IsAdditive;
             public byte Unk4;
+            public bool HasFlag1;
             public byte Unk5;
-
+            public bool Flag1;
             public byte Unk6;
+            public bool HasFlag2;
             public byte Unk7;
+            public bool Flag2;
 
             public CPooledName PooledName;
 
@@ -746,13 +753,26 @@ namespace RetroStudioPlugin.Files.FileData
                 Type = (AnimType)reader.ReadByte();
                 Unk1 = reader.ReadByte();
                 Index = reader.ReadUInt16();
+                AnimationId = unchecked((short)Index);
+
+                // Native CAnim.cpp reads mAdditive, mHasFlag1, optional mFlag1,
+                // mHasFlag2, and optional mFlag2 in this exact order.
                 Unk3 = reader.ReadByte();
+                IsAdditive = Unk3 != 0;
                 Unk4 = reader.ReadByte();
-                if (Unk4 != 0)
+                HasFlag1 = Unk4 != 0;
+                if (HasFlag1)
+                {
                     Unk5 = reader.ReadByte();
+                    Flag1 = Unk5 != 0;
+                }
                 Unk6 = reader.ReadByte();
-                if (Unk6 != 0)
+                HasFlag2 = Unk6 != 0;
+                if (HasFlag2)
+                {
                     Unk7 = reader.ReadByte();
+                    Flag2 = Unk7 != 0;
+                }
 
                 PooledName = new CPooledName(reader);
             }
