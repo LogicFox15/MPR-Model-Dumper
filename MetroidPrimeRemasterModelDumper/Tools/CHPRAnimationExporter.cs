@@ -235,7 +235,7 @@ namespace EvilWithin2Tool
                 Stopwatch clipTimer = Stopwatch.StartNew();
                 string gameNameForLog = entry.GameAnimationName ?? "(unresolved)";
                 Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
-                    $"(slot={entry.OutputSlot}, name=\"{gameNameForLog}\", entry={entryIndex}): beginning bake, " +
+                    $"(slot={entry.OutputSlot}, name=\"{gameNameForLog}\", entry={entryIndex}): beginning sparse keyframe export, " +
                     $"authoredFrames={clip.FrameCount}, nativeFrameRate={clip.FrameRate:G9}, " +
                     $"nativeDuration={nativeDurationFrames:G9} ticks, duration={durationSeconds:G9}s, streams={clip.Streams.Count}.");
 
@@ -372,6 +372,18 @@ namespace EvilWithin2Tool
                     if (clipKeyframeFrames.Count > MaxExportKeyframesPerClip)
                         throw new InvalidDataException(
                             $"Clip requires {clipKeyframeFrames.Count} source keyframes, exceeding the export safety limit of {MaxExportKeyframesPerClip}.");
+
+                    if (diagnosticsEnabled)
+                    {
+                        int rotationKeyCount = keyframesByAddress.Values.Sum(value => value.Rotation.Count);
+                        int scaleKeyCount = keyframesByAddress.Values.Sum(value => value.Scale.Count);
+                        int translationKeyCount = keyframesByAddress.Values.Sum(value => value.Translation.Count);
+                        diagnostics.AppendLine(
+                            $"  SPARSE KEYFRAME EXPORT: uniqueSourceFramePositions={clipKeyframeFrames.Count}; " +
+                            $"rotationKeys={rotationKeyCount}; scaleKeys={scaleKeyCount}; translationKeys={translationKeyCount}; " +
+                            $"nativeTimeUnitsPerSecond={NativeTimeUnitsPerSecond:G0}; " +
+                            "only original channel key times plus terminal hold keys are written.");
+                    }
 
                     if (clipTracksByAddress.Count == 0)
                     {
