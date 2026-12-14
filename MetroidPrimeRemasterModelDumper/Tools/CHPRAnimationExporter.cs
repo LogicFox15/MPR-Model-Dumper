@@ -20,14 +20,15 @@ namespace EvilWithin2Tool
     /// </summary>
     public static class CHPRAnimationExporter
     {
-        // Game-authored animation keys are at 30 Hz. Runtime evaluation interpolates
-        // between those authored samples for 60 Hz presentation, so retain the 30 Hz
-        // source keys rather than inventing additional samples.
-        private const float GameFramesPerSecond = 30.0f;
+        // Remastered clips are authored at 30 Hz and evaluated/interpolated at 60 Hz.
+        // Bake half-frame samples so glTF preserves the native player's fractional-frame interpolation.
+        private const float GameAuthoredFramesPerSecond = 30.0f;
+        private const float GameSamplingFramesPerSecond = 60.0f;
+        private const int SamplesPerAuthoredFrame = 2;
         private const string AnimationScopeNote =
             "Limitations: only CompStream skeletal TRS channels are baked. Sequence/Grid blending, " +
-            "Pose.Floats/Ints/Flags, events/actions/transitions/fades, and native additive-clip " +
-            "semantics are not represented in this glTF export.";
+            "Pose.Floats/Ints/Flags, active-movement runtime application, events/actions/transitions/fades, " +
+            "and additive-clip blending are not represented; additive clips are explicitly skipped.";
         // Keep glTF binary buffers below the 2 GiB merge limit while preserving a single rig and animation file.
         private const int MaxGltfBufferSizeBytes = 512 * 1024 * 1024;
         // Raw diagnostics are written beside the glTF, never mixed into the normal export path.
@@ -181,11 +182,13 @@ namespace EvilWithin2Tool
                 entry.AnimationType.HasValue && entry.AnimationType.Value != CHPR.SBaseInfo.AnimType.CompStream);
             int compStreamParseFailureCount = animationEntries.Count(entry =>
                 entry.AnimationType == CHPR.SBaseInfo.AnimType.CompStream && entry.CompStreamClip == null);
+            int additiveAnimationCount = animationEntries.Count(entry => entry.IsAdditive);
             if (unsupportedTypeCount > 0)
                 warnings.Add($"{unsupportedTypeCount} Sequence/Grid animation(s) were parsed but are not exported.");
             if (compStreamParseFailureCount > 0)
                 warnings.Add($"{compStreamParseFailureCount} CompStream animation(s) could not be parsed.");
-            warnings.Add("Native additive-clip semantics have not been recovered from the serialized CAnim base-info; additive clips, if present, may require a different bake rule.");
+            if (additiveAnimationCount > 0)
+                warnings.Add($"{additiveAnimationCount} additive animation(s) were identified from native CAnim base-info and skipped because additive pose composition is not implemented.");
 
             for (int entryIndex = 0; entryIndex < animationEntries.Count; entryIndex++)
             {
@@ -198,6 +201,16 @@ namespace EvilWithin2Tool
                     continue;
                 }
 
+                if (entry.IsAdditive)
+                {
+                    clipsSkipped++;
+                    string additiveWarning = $"entry {entryIndex}, slot {entry.OutputSlot}, name=\"{entry.GameAnimationName}\": native additive clip; skipped because the native additive pose-composition rule is not implemented.";
+                    warnings.Add(additiveWarning);
+                    if (diagnosticsEnabled)
+                        diagnostics.AppendLine($"SKIPPED ADDITIVE CLIP entry={entryIndex}; slot={entry.OutputSlot}; name=\"{entry.GameAnimationName}\"; reason=native additive composition is not implemented.");
+                    continue;
+                }
+
                 if (clip.FrameCount > 100000)
                 {
                     clipsSkipped++;
@@ -205,19 +218,44 @@ namespace EvilWithin2Tool
                     continue;
                 }
 
+                if (!IsFinite(clip.FrameRate) || clip.FrameRate <= 0.0f)
+                {
+                    clipsSkipped++;
+                    string rateWarning = $"entry {entryIndex}, slot {entry.OutputSlot}: invalid native CompStream frame rate {clip.FrameRate}.";
+                    warnings.Add(rateWarning);
+                    if (diagnosticsEnabled)
+                        diagnostics.AppendLine($"SKIPPED CLIP entry={entryIndex}; reason={rateWarning}");
+                    continue;
+                }
+
+                int bakeSampleCount = clip.FrameCount <= 1
+                    ? 1
+                    : checked((clip.FrameCount - 1) * SamplesPerAuthoredFrame + 1);
+                float nativeDurationFrames = clip.FrameCount <= 1
+                    ? 0.0f
+                    : (clip.FrameCount - 1) / clip.FrameRate;
+                float durationSeconds = nativeDurationFrames / GameAuthoredFramesPerSecond;
+
                 Stopwatch clipTimer = Stopwatch.StartNew();
                 string gameNameForLog = entry.GameAnimationName ?? "(unresolved)";
                 Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
                     $"(slot={entry.OutputSlot}, name=\"{gameNameForLog}\", entry={entryIndex}): beginning bake, " +
-                    $"frames={clip.FrameCount}, streams={clip.Streams.Count}.");
+                    $"authoredFrames={clip.FrameCount}, outputSamples={bakeSampleCount}, nativeFrameRate={clip.FrameRate:G9}, " +
+                    $"duration={durationSeconds:G9}s, streams={clip.Streams.Count}.");
 
                 var player = CHPRCompStreamAnimation.CreatePlayer(clip);
                 var clipTracksByAddress = new Dictionary<int, List<BoneTrack>>();
 
                 diagnostics.AppendLine();
                 diagnostics.AppendLine($"CLIP entry={entryIndex}; slot={entry.OutputSlot}; name=\"{gameNameForLog}\";");
-                diagnostics.AppendLine($"  frameCount={clip.FrameCount}; rate={clip.Rate.ToString("G9", System.Globalization.CultureInfo.InvariantCulture)}; " +
-                    $"streams={clip.Streams.Count}; outputSlotMask=0x{clip.OutputSlotMask:X12}; " +
+                diagnostics.AppendLine($"  isAdditive={entry.IsAdditive}; authoredFrameCount={clip.FrameCount}; " +
+                    $"nativeFrameRate={clip.FrameRate.ToString("G9", System.Globalization.CultureInfo.InvariantCulture)}; " +
+                    $"nativeDurationFrames={nativeDurationFrames.ToString("G9", System.Globalization.CultureInfo.InvariantCulture)}; " +
+                    $"durationSecondsAt30Hz={durationSeconds.ToString("G9", System.Globalization.CultureInfo.InvariantCulture)}; " +
+                    $"authoredFPS={GameAuthoredFramesPerSecond:G0}; outputFPS={GameSamplingFramesPerSecond:G0}; " +
+                    $"outputSampleCount={bakeSampleCount}; streams={clip.Streams.Count}; outputSlotMask=0x{clip.OutputSlotMask:X12}; " +
+                    $"declaredGroups={clip.DeclaredGroupCount}; parsedGroups={clip.ParsedGroupCount}; " +
+                    $"declaredMoves={clip.DeclaredMoveCount}; parsedMoves={clip.ParsedMoveCount}; " +
                     $"headerSize=0x{clip.HeaderSize:X}; descriptorOffset=0x{clip.DescriptorOffset:X}; " +
                     $"bitstreamOffset=0x{clip.BitstreamOffset:X}; totalSize=0x{clip.TotalSize:X}.");
                 if (diagnosticsEnabled)
@@ -331,15 +369,20 @@ namespace EvilWithin2Tool
                         continue;
                     }
 
-                    int progressInterval = Math.Max(1, clip.FrameCount / 10);
-                    for (int frame = 0; frame < clip.FrameCount; frame++)
+                    int progressInterval = Math.Max(1, bakeSampleCount / 10);
+                    int diagnosticMidSample = bakeSampleCount / 2;
+                    for (int sampleIndex = 0; sampleIndex < bakeSampleCount; sampleIndex++)
                     {
+                        float clipFrameTime = sampleIndex / (float)SamplesPerAuthoredFrame;
                         CHPRCompStreamAnimation.Pose pose =
-                            frame == 0 ? firstPose : player.Sample(frame, constantPools);
-                        int diagnosticMidFrameForBake = (clip.FrameCount - 1) / 2;
-                        if (diagnosticsEnabled && frame > 0 && (frame == diagnosticMidFrameForBake || frame == clip.FrameCount - 1))
-                            TryAppendSampledOutputValueDiagnostics(diagnostics, frame, pose);
-                        float timeSeconds = frame / GameFramesPerSecond;
+                            sampleIndex == 0 ? firstPose : player.Sample(clipFrameTime, constantPools);
+                        if (diagnosticsEnabled && sampleIndex > 0 &&
+                            (sampleIndex == diagnosticMidSample || sampleIndex == bakeSampleCount - 1))
+                            TryAppendSampledOutputValueDiagnostics(diagnostics, clipFrameTime, pose);
+
+                        // Native CAnimStream duration is (frameCount - 1) / mFrameRate.
+                        // Convert authored-frame time units to seconds using the known 30 Hz game clock.
+                        float timeSeconds = sampleIndex / (GameSamplingFramesPerSecond * clip.FrameRate);
 
                         foreach (KeyValuePair<int, List<BoneTrack>> addressTracks in clipTracksByAddress)
                         {
@@ -356,11 +399,13 @@ namespace EvilWithin2Tool
                             }
                         }
 
-                        if (frame == 0 || frame + 1 == clip.FrameCount || (frame + 1) % progressInterval == 0)
+                        if (sampleIndex == 0 || sampleIndex + 1 == bakeSampleCount ||
+                            (sampleIndex + 1) % progressInterval == 0)
                         {
                             Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
-                                $"(slot={entry.OutputSlot}): sampled frame {frame + 1}/{clip.FrameCount}; " +
-                                $"activeAddresses={clipTracksByAddress.Count}, elapsed={clipTimer.Elapsed.TotalSeconds:0.00}s.");
+                                $"(slot={entry.OutputSlot}): sampled 60 Hz output sample {sampleIndex + 1}/{bakeSampleCount} " +
+                                $"(clipFrame={clipFrameTime:G6}); activeAddresses={clipTracksByAddress.Count}, " +
+                                $"elapsed={clipTimer.Elapsed.TotalSeconds:0.00}s.");
                         }
                     }
 
@@ -418,7 +463,8 @@ namespace EvilWithin2Tool
             {
                 diagnostics.AppendLine();
                 diagnostics.AppendLine($"BAKE SUMMARY: clipsWithCompStream={animationEntries.Count(a => a.CompStreamClip != null)}; " +
-                    $"animationsAdded={animationsAdded}; channelsAdded={channelsAdded}; skippedClips={clipsSkipped}; " +
+                    $"additiveClipsSkipped={additiveAnimationCount}; animationsAdded={animationsAdded}; " +
+                    $"channelsAdded={channelsAdded}; skippedClips={clipsSkipped}; " +
                     $"matchedBoneNodes={nodeMatches}; mappedFullAddressGroups={tracksByAddress.Count}.");
             }
 
@@ -477,7 +523,8 @@ namespace EvilWithin2Tool
             }
 
             report = $"CharacterInfo {characterInfoIndex}: added {animationsAdded} animation(s), {channelsAdded} channels, and matched {nodeMatches} bone nodes " +
-                $"at {GameFramesPerSecond:0} authored FPS; skipped {clipsSkipped} CompStream clips; elapsed={totalTimer.Elapsed.TotalSeconds:0.00}s. " +
+                $"sampled at {GameSamplingFramesPerSecond:0} Hz from {GameAuthoredFramesPerSecond:0} Hz authored frames; " +
+                $"skipped {clipsSkipped} CompStream clips; elapsed={totalTimer.Elapsed.TotalSeconds:0.00}s. " +
                 AnimationScopeNote +
                 (diagnosticsEnabled ? $" Diagnostics: {diagnosticsPath}." : string.Empty);
             if (warnings.Count > 0)
@@ -920,29 +967,29 @@ namespace EvilWithin2Tool
             return BitConverter.ToString(data, offset, length).Replace("-", " ");
         }
 
-        private static void TryAppendSampledOutputValueDiagnostics(StringBuilder diagnostics, int frameIndex, CHPRCompStreamAnimation.Pose pose)
+        private static void TryAppendSampledOutputValueDiagnostics(StringBuilder diagnostics, float clipFrameTime, CHPRCompStreamAnimation.Pose pose)
         {
             if (!CHPR.DiagnosticsEnabled)
                 return;
             try
             {
-                AppendSampledOutputValueDiagnostics(diagnostics, frameIndex, pose);
+                AppendSampledOutputValueDiagnostics(diagnostics, clipFrameTime, pose);
             }
             catch (Exception ex)
             {
-                diagnostics.AppendLine($"  Sampled-output snapshot failed at frame {frameIndex} without affecting export: {ex.GetType().Name}: {ex.Message}");
+                diagnostics.AppendLine($"  Sampled-output snapshot failed at clipFrame={clipFrameTime:G9} without affecting export: {ex.GetType().Name}: {ex.Message}");
             }
         }
 
-        private static void AppendSampledOutputValueDiagnostics(StringBuilder diagnostics, int frameIndex, CHPRCompStreamAnimation.Pose pose)
+        private static void AppendSampledOutputValueDiagnostics(StringBuilder diagnostics, float clipFrameTime, CHPRCompStreamAnimation.Pose pose)
         {
             if (pose == null || pose.Transforms == null)
             {
-                diagnostics.AppendLine($"  SAMPLED OUTPUT SNAPSHOT frame={frameIndex}: Pose or Transform dictionary is null.");
+                diagnostics.AppendLine($"  SAMPLED OUTPUT SNAPSHOT clipFrame={clipFrameTime:G9}: Pose or Transform dictionary is null.");
                 return;
             }
             List<KeyValuePair<int, float[]>> entries = pose.Transforms.OrderBy(pair => pair.Key).ToList();
-            diagnostics.AppendLine($"  SAMPLED OUTPUT SNAPSHOT frame={frameIndex}; transformEntryCount={entries.Count}; " +
+            diagnostics.AppendLine($"  SAMPLED OUTPUT SNAPSHOT clipFrame={clipFrameTime:G9}; transformEntryCount={entries.Count}; " +
                 $"note=decoded Pose.Transforms values, not raw internal buffer bytes.");
             int count = Math.Min(entries.Count, MaxDiagnosticPoseEntries);
             for (int i = 0; i < count; i++)
@@ -1005,9 +1052,20 @@ namespace EvilWithin2Tool
                     byStream[stream.Index] = destinations;
                     diagnostics.AppendLine($"  Stream {stream.Index}: samplingBytecodeOffset=0x{stream.SamplingBytecodeOffset:X}; " +
                         $"bitstreamOffset=0x{stream.BitstreamOffset:X}; groups={stream.GroupCount}; channels={stream.ChannelCount}; " +
-                        $"rateMultiplier={stream.RateMultiplier}; constantPoolIndex={stream.ConstantPoolIndex}; " +
-                        $"transformEntries={destinations.Count}; distinctDestinations={destinations.Distinct().Count()}; " +
-                        $"destinations=[{FormatDestinationList(destinations)}].");
+                        $"hasActiveMoves={stream.HasActiveMoves}; activeMoveCount={stream.ActiveMoves.Count}; flag={stream.Flag}; " +
+                        $"width={stream.Width}; frameBits={stream.FrameBits}; unknownNibble={stream.UnknownNibble}; " +
+                        $"constantPoolIndex={stream.ConstantPoolIndex}; transformEntries={destinations.Count}; " +
+                        $"distinctDestinations={destinations.Distinct().Count()}; destinations=[{FormatDestinationList(destinations)}].");
+                    foreach (CHPRCompStreamAnimation.ActiveMoveRecord move in stream.ActiveMoves)
+                    {
+                        string rotation = move.Rotation == null ? "<absent>" : string.Join(", ", move.Rotation.Select(v =>
+                            v.ToString("G9", System.Globalization.CultureInfo.InvariantCulture)));
+                        string translation = move.Translation == null ? "<absent>" : string.Join(", ", move.Translation.Select(v =>
+                            v.ToString("G9", System.Globalization.CultureInfo.InvariantCulture)));
+                        diagnostics.AppendLine($"    ActiveMove id={move.Id}; flags=0x{move.Flags:X2}; " +
+                            $"velocity={move.Velocity.ToString("G9", System.Globalization.CultureInfo.InvariantCulture)}; " +
+                            $"rotation=[{rotation}]; translation=[{translation}].");
+                    }
                 }
                 catch (Exception ex)
                 {
