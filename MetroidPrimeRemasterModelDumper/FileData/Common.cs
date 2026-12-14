@@ -264,10 +264,19 @@ namespace DKCTF
 
         public bool IsZero()
         {
-            return Guid.Part1 == 0 && 
-                   Guid.Part2 == 0 && 
-                   Guid.Part3 == 0 &&
-                   Guid.Part4[0] == 0;
+            if (Guid.Part1 != 0 ||
+                Guid.Part2 != 0 ||
+                Guid.Part3 != 0)
+            {
+                return false;
+            }
+
+            if (Guid.Part4 == null)
+            {
+                return true;
+            }
+
+            return Guid.Part4.All(b => b == 0);
         }
     }
 
@@ -293,13 +302,6 @@ namespace DKCTF
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    public class Vector4f
-    {
-        public float X;
-        public float Y;
-        public float Z;
-        public float W;
-    }
 
     public struct CVector4f
     {
@@ -493,8 +495,6 @@ namespace DKCTF
             return bitField;
         }
     }
-
-
 
     public struct SAtlasLookup
     {

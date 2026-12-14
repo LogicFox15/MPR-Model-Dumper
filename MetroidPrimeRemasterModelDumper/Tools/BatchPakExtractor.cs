@@ -9,7 +9,6 @@ using MetroidPrimeRemasterModelDumper.Tools;
 using RetroStudioPlugin.Files.FileData;
 using System;
 using System.Text.Json;
-using System.Security.Cryptography.X509Certificates;
 //using static ImageLibrary.ImageDds;
 
 #nullable disable
@@ -39,7 +38,7 @@ namespace MetroidPrimeRemasterModelDumper
             currentPak = pak;
             string mode;
 
-            if(savedMode == "Empty")
+            if (savedMode == "Empty")
             {
                 Console.WriteLine("Please specify the mode to run in: ");
                 Console.WriteLine("");
@@ -52,11 +51,11 @@ namespace MetroidPrimeRemasterModelDumper
                 Console.WriteLine("    TXTR1 = Dump TXTR files");
                 Console.WriteLine("    TXTR2 = Dump TXTR files with folders for array textures");
                 Console.WriteLine("    LTPB = Light Probe Texture Bundle");
-                Console.WriteLine("    MCON = MCON test");
-                Console.WriteLine("    ROOM = Room test");
+                // Console.WriteLine("    MCON = MCON test");
+                Console.WriteLine("    ROOM = Dump ROOM and several related files");
                 Console.WriteLine("");
                 Console.WriteLine("WARNING: The way secondary and tertiary UVs are stored is not");
-                Console.WriteLine("well understood. Some UV maps may be missing or inaccurate.");
+                Console.WriteLine("fully understood. Some UV maps may be missing or inaccurate.");
                 Console.WriteLine("");
 
                 mode = Console.ReadLine();
@@ -121,12 +120,13 @@ namespace MetroidPrimeRemasterModelDumper
                                 ExtractLTPB(fileInfo.FileData, fileInfo, pak);
                             savedMode = "LTPB";
                             break;
-                        case "MCON":
-                            makeFolders = true;
-                            if (fileInfo.AssetEntry.Type == "MCON")
-                                ProcessModConTest(fileInfo.FileData, fileInfo, pak);
-                            savedMode = "MCON";
-                            break;
+                        /*
+                    case "MCON":
+                        if (fileInfo.AssetEntry.Type == "MCON")
+                            ProcessModConTest(fileInfo.FileData, fileInfo, pak);
+                        savedMode = "MCON";
+                        break;
+                        */
                         case "ROOM":
                             if (fileInfo.AssetEntry.Type == "ROOM")
                                 ProcessRoomTest(fileInfo.FileData, fileInfo, pak);
@@ -138,10 +138,10 @@ namespace MetroidPrimeRemasterModelDumper
                 {
                     Console.WriteLine("Error with file " + fileInfo.AssetEntry.FileID.ToString());
                     throw;
-                }   
+                }
             }
         }
-        
+
         #region Initial model dumping stuff
         static void ExtractCMDL(Stream stream, FileEntry Entry, PAK pak)
         {
@@ -166,39 +166,93 @@ namespace MetroidPrimeRemasterModelDumper
         {
             CHPR chpr = new CHPR(stream);
 
-            foreach (var charInfo in chpr.CharacterInfos)
+            string pakFolder = Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath);
+            string projectName = "CHPR_" + fileInfo.AssetEntry.FileID;
+            string projectFolder = Path.Combine(pakFolder, projectName);
+            Directory.CreateDirectory(projectFolder);
+
+            int totalModels = chpr.CharacterInfos.Sum(info => info.ModelNodes.Count);
+            int processedModels = 0;
+            int exportedModels = 0;
+            int skippedModels = 0;
+
+            for (int characterInfoIndex = 0; characterInfoIndex < chpr.CharacterInfos.Count; characterInfoIndex++)
             {
+                var charInfo = chpr.CharacterInfos[characterInfoIndex];
+                string characterInfoFolder = chpr.CharacterInfos.Count > 1
+                    ? $"CharacterInfo_{characterInfoIndex:D2}"
+                    : string.Empty;
+                string subCharacterFolder = "NoDefaultSubChar";
+                int defaultIndex = charInfo.SubCharData?.DefaultIndex ?? -1;
+                if (defaultIndex >= 0 && defaultIndex < charInfo.SubCharData.SubChars.Count)
+                {
+                    string selectedName = charInfo.NamePool.GetString(
+                        charInfo.SubCharData.SubChars[defaultIndex].Name);
+                    if (!string.IsNullOrWhiteSpace(selectedName))
+                        subCharacterFolder = selectedName;
+                }
+
                 foreach (var model in charInfo.ModelNodes)
                 {
+                    processedModels++;
+                    string modelGuid = model.ModelFileGuid.ToString();
+                    string modelName = charInfo.NamePool.GetString(model.Name);
+
                     try
                     {
-                        FileEntry file = SearchForFile(model.ModelFileGuid.ToString());
+                        FileEntry file = SearchForFile(modelGuid);
+                        if (file?.FileData == null || file.AssetEntry == null)
+                        {
+                            skippedModels++;
+                            Console.WriteLine($"[CHPR] Model {processedModels}/{totalModels} could not be located: name=\"{modelName}\", asset={modelGuid}; skipping.");
+                            continue;
+                        }
 
-                        // sub name
-                        string folder = charInfo.NamePool.GetString(chpr.CharacterInfos[0].SubCharData.SubChars[0].Name);
-
-                        // Add pak folder name onto it
-                        folder = Path.Combine(Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath), folder,
-                            file.AssetEntry.FileID.ToString());
-
-                        //Console.WriteLine(model.ModelFileGuid.ToString());
-
-                        if (!Directory.Exists(folder))
-                            Directory.CreateDirectory(folder);
+                        string folder = string.IsNullOrEmpty(characterInfoFolder)
+                            ? Path.Combine(projectFolder, subCharacterFolder, file.AssetEntry.FileID.ToString())
+                            : Path.Combine(projectFolder, characterInfoFolder, subCharacterFolder, file.AssetEntry.FileID.ToString());
+                        Directory.CreateDirectory(folder);
 
                         var cmdl = new CMDL(file.FileData);
-                        string modelName = charInfo.NamePool.GetString(model.Name);
+                        string outputName = string.IsNullOrWhiteSpace(modelName)
+                            ? file.AssetEntry.FileID.ToString()
+                            : modelName;
+                        string outputPath = Path.Combine(folder, outputName);
 
-                        string path = Path.Combine(folder, modelName + ".gltf");
-                        CMDLExporter.Export(cmdl, path, chpr, saveLODs);
+                        CMDLExporter.Export(cmdl, outputPath, chpr, saveLODs, characterInfoIndex);
+                        exportedModels++;
+                        Console.WriteLine($"[CHPR] Exported model {processedModels}/{totalModels}: {modelName} ({modelGuid}).");
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        break;
+                        skippedModels++;
+                        Console.WriteLine($"[CHPR] Model {processedModels}/{totalModels} failed; continuing with remaining references. name=\"{modelName}\", asset={modelGuid}; {ex.GetType().Name}: {ex.Message}");
                     }
-                    
                 }
             }
+
+            for (int characterInfoIndex = 0; characterInfoIndex < chpr.CharacterInfos.Count; characterInfoIndex++)
+            {
+                string animationSuffix = chpr.CharacterInfos.Count > 1
+                    ? $"_CharacterInfo_{characterInfoIndex:D2}"
+                    : string.Empty;
+                string sharedRigPath = Path.Combine(projectFolder, projectName + "_Animations" + animationSuffix);
+                try
+                {
+                    CMDLExporter.ExportRig(sharedRigPath, chpr, characterInfoIndex);
+                    bool appended = CHPRAnimationExporter.AppendToGltf(
+                        sharedRigPath + ".gltf", chpr, characterInfoIndex, out string animationReport);
+                    Console.WriteLine("[CHPR] Shared animation export: " + animationReport);
+                    if (!appended)
+                        Console.WriteLine("[CHPR] Shared rig was written, but this CharacterInfo produced no CompStream skeletal glTF channels.");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[CHPR] Shared rig export failed for CharacterInfo {characterInfoIndex} without invalidating model exports: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            Console.WriteLine($"[CHPR] Character project extraction finished: exported={exportedModels}, skipped/failed={skippedModels}, total references={totalModels}.");
         }
 
         static void ExtractTXTR(Stream stream, FileEntry Entry, PAK pak)
@@ -206,51 +260,35 @@ namespace MetroidPrimeRemasterModelDumper
             var txtr = new TXTR(Entry.FileData);
             string textureName = Entry.AssetEntry.FileID.ToString();
 
-            Console.WriteLine(txtr.TextureHeader.Format);
+            bool isCubemap = txtr.TextureHeader.Type == 3;
 
-            GenericTextureBase genericTexture = new()
+            bool isLightmap =
+                txtr.TextureHeader.Format == 81 ||
+                txtr.TextureHeader.Format == 82;
+
+            bool useDds = isCubemap || isLightmap;
+
+            string folder = Path.Combine(Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath));
+
+            if (makeFolders && txtr.TextureHeader.Type >= 2)
             {
-                Name = textureName,
-                Width = txtr.TextureHeader.Width,
-                Height = txtr.TextureHeader.Height,
-                ImageFormat = new ImageFormat(TXTR.FormatList[txtr.TextureHeader.Format]),
-            };
-
-            string folder;
-            string path;
-
-            if (makeFolders && txtr.TextureHeader.Type >= 4)
-            {
-                folder = Path.Combine(Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath));
-
-                if (!Directory.Exists(folder))
-                {
-                    Directory.CreateDirectory(folder);
-                }
-
-                folder += "/" + textureName;
-
-                if (!Directory.Exists(folder))
-                {
-                    Directory.CreateDirectory(folder);
-                }
-
-                path = Path.Combine(folder, $"{textureName}.txtr.png");
+                folder = Path.Combine(folder, textureName);
             }
-            else
-            {
-                folder = Path.Combine(Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath));
-
-                if (!Directory.Exists(folder))
-                {
-                    Directory.CreateDirectory(folder);
-                }
-                path = Path.Combine(folder, $"{textureName}.txtr.png");
-            }
+            Directory.CreateDirectory(folder);
+            string extension = useDds ? ".dds" : ".png";
+            string outputPath = Path.Combine(folder, textureName + extension);
 
             try
             {
-                ExportToPng(path, txtr);
+                Console.WriteLine($"Exporting {textureName} " + $"Format={txtr.TextureHeader.Format} " + $"Type={txtr.TextureHeader.Type} " + $"Layers={txtr.TextureHeader.Depth} " + $"Cubemap={isCubemap} " + $"Lightmap={isLightmap} " + $"Output={extension}");
+                if (useDds)
+                {
+                    DdsTextureExporter.Export(txtr, outputPath, true);
+                }
+                else
+                {
+                    ExportToPng(outputPath, txtr);
+                }
             }
             catch
             {
@@ -273,7 +311,17 @@ namespace MetroidPrimeRemasterModelDumper
         static void ProcessModConTest(Stream stream, FileEntry Entry, PAK pak)
         {
             var mcon = new MCON(Entry.FileData);
+
             Console.WriteLine("Successfully consumed a MCON: " + Entry.AssetEntry.FileID.ToString());
+
+            if (mcon.data.visualData.waterModelCount > 0)
+            {
+                Console.WriteLine("Found a MCON with the second asset list populated.");
+                Console.WriteLine("File ID: " + Entry.AssetEntry.FileID.ToString());
+                Console.WriteLine("Package: " + pak.FileInfo.FileName.ToString());
+                Console.WriteLine("Press any key to continue");
+                Console.ReadKey();
+            }
         }
 
         static void ProcessRoomTest(Stream stream, FileEntry Entry, PAK pak)
@@ -291,7 +339,7 @@ namespace MetroidPrimeRemasterModelDumper
 
             RoomInfoPrinter.PrintParsedObjects(folder, newRoom);
             RoomInfoPrinter.PrintStaticLights(folder, newRoom);
-            CMDLExporterNew.ExportRoom(newRoom, folder, false);
+            MCONExporter.ExportRoom(newRoom, folder, false);
 
             Console.WriteLine("Successfully consumed a ROOM: " + Entry.AssetEntry.FileID.ToString());
         }
@@ -334,6 +382,7 @@ namespace MetroidPrimeRemasterModelDumper
         }
         #endregion
 
+        #region Image Handling
         static void ExportToPng(string outputPath, TXTR txtr)
         {
             // Type 2 = 3D Texture. If it is 3D, use Depth. Otherwise, Depth is 1.
@@ -352,7 +401,10 @@ namespace MetroidPrimeRemasterModelDumper
             genericTexture.PlatformSwizzle = new PlatformSwizzleSwitch();
             genericTexture.Data = txtr.BufferData;
 
-            if(txtr.TextureHeader.Type >= 2)
+
+            bool layered = txtr.TextureHeader.Type == 3 || txtr.TextureHeader.Type >= 4;
+
+            if (txtr.TextureHeader.Type >= 2)
             {
                 genericTexture.ArrayCount = txtr.TextureHeader.Depth;
             }
@@ -393,6 +445,50 @@ namespace MetroidPrimeRemasterModelDumper
             genericTexture.Export(outputPath);
         }
 
+        static void ExtractTXTRDDS(Stream stream, FileEntry Entry, PAK pak, bool useLayerFolders)
+        {
+            var txtr = new TXTR(Entry.FileData);
+
+            string textureName =
+                Entry.AssetEntry.FileID.ToString();
+
+            string pakFolder = Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath);
+
+            string folder = Path.Combine(pakFolder);
+
+            bool layered = txtr.TextureHeader.Type == 3 || txtr.TextureHeader.Type >= 4;
+
+            if (useLayerFolders && layered)
+            {
+                folder = Path.Combine(folder, textureName);
+            }
+
+            if (!Directory.Exists(folder))
+                Directory.CreateDirectory(folder);
+
+            string outputPath = Path.Combine(folder, $"{textureName}.txtr.dds");
+
+            try
+            {
+                Console.WriteLine($"Exporting {textureName} " + $"Format={txtr.TextureHeader.Format} " + $"Type={txtr.TextureHeader.Type} " + $"Layers={txtr.TextureHeader.Depth}");
+                DdsTextureExporter.Export(txtr, outputPath, true);
+                Console.WriteLine($"Finished DDS export: {outputPath}");
+            }
+            catch (Exception ex)
+            {
+                string errorPath = Path.Combine(folder, "ErroredTextures.txt");
+
+                File.AppendAllText(errorPath, $"{Environment.NewLine}" + $"{textureName}     " + $"Format: {txtr.TextureHeader.Format}     " + $"Type: {txtr.TextureHeader.Type}" + $"{Environment.NewLine}" + ex);
+
+                /*
+                 * Keep your existing fallback behavior so a bad/unsupported texture
+                 * still gives you the raw GPU data for investigation.
+                 */
+                File.WriteAllBytes(Path.Combine(folder, $"{textureName}.bin"), txtr.BufferData ?? Array.Empty<byte>());
+            }
+        }
+        #endregion
+
         #region File gathering
         public static FileEntry SearchForFile(string FileID)
         {
@@ -413,7 +509,7 @@ namespace MetroidPrimeRemasterModelDumper
         public static FileEntry LocateFile(string ModelName)
         {
             string ManifestContent = File.ReadAllText(AppContext.BaseDirectory + "/FileManifest.json");
-            MaterialManifestSerializableEntry[] manifestEntries = JsonSerializer.Deserialize<MaterialManifestSerializableEntry[]>(ManifestContent);
+            ManifestSerializableEntry[] manifestEntries = JsonSerializer.Deserialize<ManifestSerializableEntry[]>(ManifestContent);
             //Console.WriteLine("Total manifest entries: " + manifestEntries.Count());
 
             FileEntry TargetedFile = new FileEntry();
@@ -456,6 +552,37 @@ namespace MetroidPrimeRemasterModelDumper
                 }
             }
             return TargetedFile;
+        }
+
+        public static string LocateParentPak(string TextureName)
+        {
+            string ManifestContent = File.ReadAllText(AppContext.BaseDirectory + "/FileManifest.json");
+            ManifestSerializableEntry[] manifestEntries = JsonSerializer.Deserialize<ManifestSerializableEntry[]>(ManifestContent);
+            //Console.WriteLine("Total manifest entries: " + manifestEntries.Count());
+            string TargetedFileParent = null;
+
+            bool foundFile = false;
+
+            for (int i = 0; i < manifestEntries.Length; i++)
+            {
+                for (int c = 0; c < manifestEntries[i].Files.Count(); c++)
+                {
+                    if (manifestEntries[i].Files[c] == TextureName)
+                    {
+                        TargetedFileParent = manifestEntries[i].PakName;
+                        foundFile = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!foundFile)
+            {
+                //Console.WriteLine("Unable to find file");
+                TargetedFileParent = null;
+            }
+
+            return TargetedFileParent;
         }
         #endregion
 

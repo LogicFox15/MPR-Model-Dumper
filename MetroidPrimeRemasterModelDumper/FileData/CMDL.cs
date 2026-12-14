@@ -138,7 +138,6 @@ namespace DKCTF
                         //  if (buffer.DecompressedSize != data.Length)
                         //      throw new Exception();
 
-
                         IndexBytes.Add(data);
 
                         //All indices
@@ -333,7 +332,11 @@ namespace DKCTF
                     reader.ReadBytes(24); //Shader guid and extras?
                     uint numTypes = reader.ReadByte();
                     reader.ReadBytes(3);
-                    reader.ReadUInt32s((int)numTypes); //type list, fourcc
+
+                    for (int j = 0; j < numTypes; j++)
+                    {
+                        material.Features.Add(reader.ReadStruct<Magic>());
+                    }
 
                     uint numDataInts = reader.ReadUInt32();
 
@@ -350,11 +353,16 @@ namespace DKCTF
 
                 uint numData = reader.ReadUInt32();
 
-                //A list of data types
                 for (int j = 0; j < numData; j++)
                 {
-                    var dtype = reader.ReadStruct<Magic>();
-                    var dformat = reader.ReadStruct<Magic>();
+                    string dtype = reader.ReadStruct<Magic>();
+                    string dformat = reader.ReadStruct<Magic>();
+
+                    material.DataTypes.Add(new CMaterialDataType
+                    {
+                        ID = dtype,
+                        Format = dformat
+                    });
                 }
 
                 //Actual data type data
@@ -364,7 +372,6 @@ namespace DKCTF
                     var dformat = reader.ReadStruct<Magic>();
 
                     //Console.WriteLine($"dtype {dtype} {dformat}");
-
                     switch (dformat)
                     {
                         case "TXTR": //Texture
@@ -688,16 +695,11 @@ namespace DKCTF
 
             public uint Flags { get; set; }
 
+            public List<string> Features = new List<string>();
+
+            public List<CMaterialDataType> DataTypes = new List<CMaterialDataType>();
+
             public List<CTexture> Textures = new List<CTexture>();
-
-            //public List<float> Scalars = new List<float>();
-            //public List<int> Int = new List<int>();
-            //public List<int[]> Int4 = new List<int[]>();
-            //public List<float[]> Matrices = new List<float[]>();
-
-            //public List<Color4f> Colors = new List<Color4f>();
-
-            //public Dictionary<string, CMaterialTextureTokenData> Textures = new Dictionary<string, CMaterialTextureTokenData>();
 
             public Dictionary<string, float> Scalars = new Dictionary<string, float>();
             public Dictionary<string, int> Int = new Dictionary<string, int>();
@@ -705,6 +707,12 @@ namespace DKCTF
             public Dictionary<string, float[]> Matrices = new Dictionary<string, float[]>();
 
             public Dictionary<string, Color4f> Colors = new Dictionary<string, Color4f>();
+        }
+
+        public class CMaterialDataType
+        {
+            public string ID;
+            public string Format;
         }
 
         public class CMesh
