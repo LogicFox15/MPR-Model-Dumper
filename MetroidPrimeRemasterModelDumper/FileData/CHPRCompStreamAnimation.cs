@@ -30,10 +30,18 @@ namespace DKCTF
             public ushort HeaderSize { get; internal set; }
             public ushort DescriptorOffset { get; internal set; }
             public uint BitstreamOffset { get; internal set; }
-            public float Rate { get; internal set; }
+            // Native CAnimStream::mFrameRate. Native duration is (FrameCount - 1) / FrameRate.
+            // The game-authored frame clock is converted to seconds by the exporter.
+            public float FrameRate { get; internal set; }
+            // Compatibility alias for existing diagnostic/report callers.
+            public float Rate => FrameRate;
             public ushort FrameCount { get; internal set; }
             public ulong OutputSlotMask { get; internal set; }
             public ushort DecodedSize { get; internal set; }
+            public int DeclaredGroupCount { get; internal set; }
+            public int DeclaredMoveCount { get; internal set; }
+            public int ParsedGroupCount { get; internal set; }
+            public int ParsedMoveCount { get; internal set; }
             public int StreamOffsetBits { get; internal set; }
             public ushort HeaderValueAt0x1A { get; internal set; }
             public byte[] HeaderExtension { get; internal set; } = Array.Empty<byte>();
@@ -52,18 +60,34 @@ namespace DKCTF
             public int BitstreamOffset { get; internal set; }
             public int SamplingBytecodeOffset { get; internal set; }
             public int GroupCount { get; internal set; }
-            public bool HasConstants { get; internal set; }
-            public bool Flag0 { get; internal set; }
-            public int RateMultiplier { get; internal set; }
+            // Native SStreamInfo::mHasMoves. When set, an active-movement table follows the groups.
+            public bool HasActiveMoves { get; internal set; }
+            // Native SStreamInfo::mFlag; its runtime meaning is not established.
+            public bool Flag { get; internal set; }
+            // Native SStreamInfo::mWidth. This is a per-stream bit-width field, not a time multiplier.
+            public int Width { get; internal set; }
+            public int FrameBits { get; internal set; }
             public int LastFrame { get; internal set; }
-            public int ChangedChannelCountBits { get; internal set; }
+            // Native x6_unknown nibble. The current keyframe decoder uses it as the changed-count width.
+            public int UnknownNibble { get; internal set; }
             public int ConstantPoolIndex { get; internal set; }
             public int ChannelCount { get; internal set; }
             public int ValueBufferSize { get; internal set; }
             public byte[] ValueBuffer { get; internal set; } = Array.Empty<byte>();
 
             public List<GroupInfo> Groups { get; } = new List<GroupInfo>();
-            public List<ConstantRecord> Constants { get; } = new List<ConstantRecord>();
+            public List<ActiveMoveRecord> ActiveMoves { get; } = new List<ActiveMoveRecord>();
+        }
+
+        public sealed class ActiveMoveRecord
+        {
+            public ushort Id { get; internal set; }
+            // Native flags: bit 0 means rotation is present; bit 2 means translation is present.
+            public byte Flags { get; internal set; }
+            public float Velocity { get; internal set; }
+            // Native CQuaternion component order is retained as read from the bitstream.
+            public float[] Rotation { get; internal set; }
+            public float[] Translation { get; internal set; }
         }
 
         public sealed class GroupInfo
@@ -75,14 +99,6 @@ namespace DKCTF
             public int ChannelBase { get; internal set; }
             public int ValueOffset { get; internal set; }
             public int ExtraCount { get; internal set; }
-        }
-
-        public sealed class ConstantRecord
-        {
-            public ushort Key { get; internal set; }
-            public uint RawValue { get; internal set; }
-            public float[] Rotation { get; internal set; }
-            public float[] Translation { get; internal set; }
         }
 
         public sealed class DescriptorCommand
@@ -124,7 +140,7 @@ namespace DKCTF
             ushort headerSize = ReadUInt16(compStream, 4);
             ushort descriptorOffset = ReadUInt16(compStream, 6);
             uint bitstreamOffset = ReadUInt32(compStream, 8);
-            float rate = BitConverter.Int32BitsToSingle(unchecked((int)ReadUInt32(compStream, 0x0C)));
+            float frameRate = BitConverter.Int32BitsToSingle(unchecked((int)ReadUInt32(compStream, 0x0C)));
             ushort frameCount = ReadUInt16(compStream, 0x10);
 
             // The six bytes at 0x12..0x17 occupy the remainder of the Remastered
@@ -151,7 +167,7 @@ namespace DKCTF
                 HeaderSize = headerSize,
                 DescriptorOffset = descriptorOffset,
                 BitstreamOffset = bitstreamOffset,
-                Rate = rate,
+                FrameRate = frameRate,
                 FrameCount = frameCount,
                 OutputSlotMask = outputSlotMask,
                 DecodedSize = 0,
@@ -176,8 +192,11 @@ namespace DKCTF
         {
             var bits = new LsbBitReader(clip.RawCompStream, clip.HeaderSize, 0);
             int streamCount = checked((int)bits.Read(4));
-            bits.Read(10); // Reserved/unknown stream-table bits.
-            bits.Read(4);  // Reserved/unknown stream-table bits.
+            clip.DeclaredGroupCount = checked((int)bits.Read(10));
+            clip.DeclaredMoveCount = checked((int)bits.Read(4));
+
+            int parsedGroupCount = 0;
+            int parsedMoveCount = 0;
 
             for (int s = 0; s < streamCount; s++)
             {
@@ -187,16 +206,18 @@ namespace DKCTF
                     BitstreamOffset = checked((int)bits.Read(clip.StreamOffsetBits)),
                     SamplingBytecodeOffset = checked((int)bits.Read(clip.StreamOffsetBits)),
                     GroupCount = checked((int)bits.Read(4)),
-                    HasConstants = bits.Read(1) != 0,
-                    Flag0 = bits.Read(1) != 0,
-                    RateMultiplier = checked((int)bits.Read(4)),
-                    ChangedChannelCountBits = checked((int)bits.Read(4)),
+                    HasActiveMoves = bits.Read(1) != 0,
+                    Flag = bits.Read(1) != 0,
+                    Width = checked((int)bits.Read(4)),
+                    UnknownNibble = checked((int)bits.Read(4)),
                     ConstantPoolIndex = checked((int)bits.Read(4))
                 };
 
-                stream.LastFrame = clip.FrameCount == 0
+                stream.LastFrame = clip.FrameCount == 0 ? 0 : clip.FrameCount - 1;
+                stream.FrameBits = clip.FrameCount == 0
                     ? 0
-                    : checked((clip.FrameCount - 1) * stream.RateMultiplier);
+                    : checked((clip.FrameCount - 1) * stream.Width);
+                parsedGroupCount = checked(parsedGroupCount + stream.GroupCount);
 
                 int channelBase = 0;
                 int valueOffset = 0;
@@ -236,37 +257,44 @@ namespace DKCTF
                 if (stream.SamplingBytecodeOffset >= clip.TotalSize)
                     throw new InvalidDataException($"Stream {s} sampling-bytecode offset 0x{stream.SamplingBytecodeOffset:X} is outside CompStream.");
 
-                if (stream.HasConstants)
+                if (stream.HasActiveMoves)
                 {
-                    int constantCount = checked((int)bits.Read(4));
-                    for (int c = 0; c < constantCount; c++)
+                    int moveCount = checked((int)bits.Read(4));
+                    parsedMoveCount = checked(parsedMoveCount + moveCount);
+
+                    for (int moveIndex = 0; moveIndex < moveCount; moveIndex++)
                     {
-                        var constant = new ConstantRecord
+                        var move = new ActiveMoveRecord
                         {
-                            Key = checked((ushort)bits.Read(16)),
-                            RawValue = checked((uint)bits.Read(32))
+                            Id = checked((ushort)bits.Read(16)),
+                            Velocity = ReadSingleBits(bits.Read(32))
                         };
 
                         if (bits.Read(1) != 0)
                         {
-                            constant.Rotation = new float[4];
+                            move.Flags |= 1;
+                            move.Rotation = new float[4];
                             for (int component = 0; component < 4; component++)
-                                constant.Rotation[component] = ReadSingleBits(bits.Read(32));
+                                move.Rotation[component] = ReadSingleBits(bits.Read(32));
                         }
 
                         if (bits.Read(1) != 0)
                         {
-                            constant.Translation = new float[3];
+                            move.Flags |= 4;
+                            move.Translation = new float[3];
                             for (int component = 0; component < 3; component++)
-                                constant.Translation[component] = ReadSingleBits(bits.Read(32));
+                                move.Translation[component] = ReadSingleBits(bits.Read(32));
                         }
 
-                        stream.Constants.Add(constant);
+                        stream.ActiveMoves.Add(move);
                     }
                 }
 
                 clip.Streams.Add(stream);
             }
+
+            clip.ParsedGroupCount = parsedGroupCount;
+            clip.ParsedMoveCount = parsedMoveCount;
         }
 
         private static void ParseDescriptors(ParsedClip clip)
