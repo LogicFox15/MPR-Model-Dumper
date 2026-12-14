@@ -21,8 +21,19 @@ namespace DKCTF
             public Dictionary<int, float> Floats { get; } = new Dictionary<int, float>();
             public Dictionary<int, int> Ints { get; } = new Dictionary<int, int>();
 
+            // Source keyframe times for each transform property, expressed in CompStream frame units.
+            public Dictionary<int, TransformKeyframes> TransformKeyframes { get; } =
+                new Dictionary<int, TransformKeyframes>();
+
             // Flags from group type 3, keyed by (stream, group, channel).
             public Dictionary<long, int> Flags { get; } = new Dictionary<long, int>();
+        }
+
+        public sealed class TransformKeyframes
+        {
+            public List<int> Rotation { get; } = new List<int>();
+            public List<int> Scale { get; } = new List<int>();
+            public List<int> Translation { get; } = new List<int>();
         }
 
         public static Player CreatePlayer(ParsedClip clip)
@@ -45,6 +56,7 @@ namespace DKCTF
             private readonly int[][] nextKeyFrames;
             private readonly float[][] inverseDeltas;
             private readonly byte[][] values;
+            private readonly List<int>[][] channelKeyframeFrames;
             private readonly Dictionary<long, int> flags = new Dictionary<long, int>();
             private readonly bool[] streamInitialized;
 
@@ -58,6 +70,7 @@ namespace DKCTF
                 nextKeyFrames = new int[count][];
                 inverseDeltas = new float[count][];
                 values = new byte[count][];
+                channelKeyframeFrames = new List<int>[count][];
                 streamInitialized = new bool[count];
 
                 for (int s = 0; s < count; s++)
@@ -67,6 +80,23 @@ namespace DKCTF
                     nextKeyFrames[s] = new int[stream.ChannelCount];
                     inverseDeltas[s] = new float[stream.ChannelCount];
                     values[s] = (byte[])stream.ValueBuffer.Clone();
+                    channelKeyframeFrames[s] = new List<int>[stream.ChannelCount];
+                    for (int channel = 0; channel < stream.ChannelCount; channel++)
+                        channelKeyframeFrames[s][channel] = new List<int>();
+                }
+            }
+
+            /// <summary>
+            /// Decodes the stream to its end so every channel's original keyframe positions
+            /// are known. Sampling backwards afterward safely reinitializes the stream state.
+            /// </summary>
+            public void PrepareKeyframeTimeline()
+            {
+                for (int streamIndex = 0; streamIndex < clip.Streams.Count; streamIndex++)
+                {
+                    if (!streamInitialized[streamIndex])
+                        InitializeStream(streamIndex);
+                    SeekStream(streamIndex, clip.Streams[streamIndex].LastFrame);
                 }
             }
 
@@ -159,6 +189,8 @@ namespace DKCTF
                 Array.Clear(nextKeyFrames[streamIndex], 0, nextKeyFrames[streamIndex].Length);
                 Array.Clear(inverseDeltas[streamIndex], 0, inverseDeltas[streamIndex].Length);
 
+                // Keep the collected timeline when playback seeks backward; the encoded
+                // keyframe layout is immutable for this player instance.
                 var bits = new LsbBitReader(clip.RawCompStream, stream.BitstreamOffset, 0);
                 List<int[]> firstUpdates = BuildDeltaLists(streamIndex, bits, 0);
                 ApplyUpdates(streamIndex, bits, firstUpdates);
@@ -192,7 +224,11 @@ namespace DKCTF
                         {
                             GroupInfo group = stream.Groups[g];
                             if (group.Hold && group.ChannelCount > 0)
+                            {
                                 updates.Add(AllChannels(g, group.ChannelCount));
+                                for (int c = 0; c < group.ChannelCount; c++)
+                                    RecordKeyframe(streamIndex, group.ChannelBase + c, currentFrame[streamIndex]);
+                            }
                         }
                     }
                     else
@@ -204,6 +240,18 @@ namespace DKCTF
                 }
 
                 bitPositions[streamIndex] = bits.PositionBits;
+
+                // The final frame is handled by a special native path which does not
+                // call BuildDeltaLists. Include channels whose pending next key is the
+                // clip's final frame so their endpoint is represented in exported data.
+                if (currentFrame[streamIndex] == stream.LastFrame)
+                {
+                    for (int channel = 0; channel < stream.ChannelCount; channel++)
+                    {
+                        if (nextKeyFrames[streamIndex][channel] == currentFrame[streamIndex])
+                            RecordKeyframe(streamIndex, channel, currentFrame[streamIndex]);
+                    }
+                }
             }
 
             /// <summary>
@@ -242,6 +290,7 @@ namespace DKCTF
                             continue;
 
                         previousKeyFrames[streamIndex][channel] = nextKeyFrames[streamIndex][channel];
+                        RecordKeyframe(streamIndex, channel, frame);
                         int delta = checked((int)bits.Read(deltaWidth)) & 0xFFFF;
                         nextKeyFrames[streamIndex][channel] = (nextKeyFrames[streamIndex][channel] + delta) & 0xFFFF;
                         inverseDeltas[streamIndex][channel] = 1.0f / delta;
@@ -258,6 +307,38 @@ namespace DKCTF
                 }
 
                 return lists;
+            }
+
+            private void RecordKeyframe(int streamIndex, int channel, int frame)
+            {
+                List<int> frames = channelKeyframeFrames[streamIndex][channel];
+                if (frames.Count == 0 || frames[frames.Count - 1] != frame)
+                    frames.Add(frame);
+            }
+
+            private List<int> GetReferenceKeyframes(int streamIndex, int reference)
+            {
+                if ((reference & 0x8000) == 0)
+                    return new List<int> { 0 };
+
+                StreamInfo stream = clip.Streams[streamIndex];
+                int groupIndex = (reference >> 10) & 15;
+                int channel = reference & 0x3FF;
+                GroupInfo group = GetSamplingGroup(stream, groupIndex);
+                ValidateGroupChannel(group, channel, streamIndex);
+                return new List<int>(channelKeyframeFrames[streamIndex][group.ChannelBase + channel]);
+            }
+
+            private TransformKeyframes BuildTransformKeyframes(
+                int streamIndex, int rotationReference, int scaleReference, int translationReference, bool hasScale)
+            {
+                var result = new TransformKeyframes();
+                result.Rotation.AddRange(GetReferenceKeyframes(streamIndex, rotationReference));
+                result.Scale.AddRange(hasScale
+                    ? GetReferenceKeyframes(streamIndex, scaleReference)
+                    : new List<int> { 0 });
+                result.Translation.AddRange(GetReferenceKeyframes(streamIndex, translationReference));
+                return result;
             }
 
             private void ApplyUpdates(int streamIndex, LsbBitReader bits, List<int[]> updateLists)
@@ -461,7 +542,14 @@ namespace DKCTF
                                     else
                                         DecodeVector(streamIndex, translationRef, time, transform, 7);
 
-                                    output.Transforms[AdvanceDestination(destination, 5 * i)] = transform;
+                                    int transformDestination = AdvanceDestination(destination, 5 * i);
+                                    output.Transforms[transformDestination] = transform;
+                                    output.TransformKeyframes[transformDestination] = BuildTransformKeyframes(
+                                        streamIndex,
+                                        CHPRCompStreamAnimation.ReadUInt16(data, entry),
+                                        scaleRef,
+                                        translationRef,
+                                        hasScale: true);
                                 }
                                 q += 4 + bytes;
                                 break;
@@ -482,7 +570,14 @@ namespace DKCTF
                                     else
                                         DecodeVector(streamIndex, translationRef, time, transform, 4);
 
-                                    output.Transforms[AdvanceDestination(destination, 7 * i)] = transform;
+                                    int transformDestination = AdvanceDestination(destination, 7 * i);
+                                    output.Transforms[transformDestination] = transform;
+                                    output.TransformKeyframes[transformDestination] = BuildTransformKeyframes(
+                                        streamIndex,
+                                        CHPRCompStreamAnimation.ReadUInt16(data, entry),
+                                        0,
+                                        translationRef,
+                                        hasScale: false);
                                 }
                                 q += 4 + bytes;
                                 break;
