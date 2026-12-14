@@ -312,8 +312,9 @@ namespace DKCTF
             private void RecordKeyframe(int streamIndex, int channel, int frame)
             {
                 List<int> frames = channelKeyframeFrames[streamIndex][channel];
-                if (frames.Count == 0 || frames[frames.Count - 1] != frame)
-                    frames.Add(frame);
+                int insertionIndex = frames.BinarySearch(frame);
+                if (insertionIndex < 0)
+                    frames.Insert(~insertionIndex, frame);
             }
 
             private List<int> GetReferenceKeyframes(int streamIndex, int reference)
