@@ -24,7 +24,7 @@ namespace EvilWithin2Tool
         // Bake half-frame samples so glTF preserves the native player's fractional-frame interpolation.
         private const float GameAuthoredFramesPerSecond = 30.0f;
         private const float GameSamplingFramesPerSecond = 60.0f;
-        private const int SamplesPerAuthoredFrame = 2;
+        private const int MaxBakeSamplesPerClip = 200000;
         private const string AnimationScopeNote =
             "Limitations: only CompStream skeletal TRS channels are baked. Sequence/Grid blending, " +
             "Pose.Floats/Ints/Flags, active-movement runtime application, events/actions/transitions/fades, " +
@@ -228,13 +228,22 @@ namespace EvilWithin2Tool
                     continue;
                 }
 
-                int bakeSampleCount = clip.FrameCount <= 1
-                    ? 1
-                    : checked((clip.FrameCount - 1) * SamplesPerAuthoredFrame + 1);
                 float nativeDurationFrames = clip.FrameCount <= 1
                     ? 0.0f
                     : (clip.FrameCount - 1) / clip.FrameRate;
                 float durationSeconds = nativeDurationFrames / GameAuthoredFramesPerSecond;
+                double requestedBakeIntervals = Math.Ceiling((double)durationSeconds * GameSamplingFramesPerSecond);
+                if (double.IsNaN(requestedBakeIntervals) || double.IsInfinity(requestedBakeIntervals) ||
+                    requestedBakeIntervals > MaxBakeSamplesPerClip - 1)
+                {
+                    clipsSkipped++;
+                    string sampleLimitWarning = $"entry {entryIndex}, slot {entry.OutputSlot}: native duration {durationSeconds:G9}s requires too many 60 Hz samples.";
+                    warnings.Add(sampleLimitWarning);
+                    if (diagnosticsEnabled)
+                        diagnostics.AppendLine($"SKIPPED CLIP entry={entryIndex}; reason={sampleLimitWarning}");
+                    continue;
+                }
+                int bakeSampleCount = checked((int)requestedBakeIntervals + 1);
 
                 Stopwatch clipTimer = Stopwatch.StartNew();
                 string gameNameForLog = entry.GameAnimationName ?? "(unresolved)";
@@ -373,16 +382,16 @@ namespace EvilWithin2Tool
                     int diagnosticMidSample = bakeSampleCount / 2;
                     for (int sampleIndex = 0; sampleIndex < bakeSampleCount; sampleIndex++)
                     {
-                        float clipFrameTime = sampleIndex / (float)SamplesPerAuthoredFrame;
+                        // Convert the 60 Hz output clock back to authored clip-frame time.
+                        // mFrameRate scales native duration, so it also scales source-frame advancement.
+                        float timeSeconds = Math.Min(sampleIndex / GameSamplingFramesPerSecond, durationSeconds);
+                        float clipFrameTime = Math.Min(clip.FrameCount - 1,
+                            timeSeconds * GameAuthoredFramesPerSecond * clip.FrameRate);
                         CHPRCompStreamAnimation.Pose pose =
                             sampleIndex == 0 ? firstPose : player.Sample(clipFrameTime, constantPools);
                         if (diagnosticsEnabled && sampleIndex > 0 &&
                             (sampleIndex == diagnosticMidSample || sampleIndex == bakeSampleCount - 1))
                             TryAppendSampledOutputValueDiagnostics(diagnostics, clipFrameTime, pose);
-
-                        // Native CAnimStream duration is (frameCount - 1) / mFrameRate.
-                        // Convert authored-frame time units to seconds using the known 30 Hz game clock.
-                        float timeSeconds = sampleIndex / (GameSamplingFramesPerSecond * clip.FrameRate);
 
                         foreach (KeyValuePair<int, List<BoneTrack>> addressTracks in clipTracksByAddress)
                         {
