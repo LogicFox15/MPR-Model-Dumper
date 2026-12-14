@@ -681,6 +681,14 @@ namespace EvilWithin2Tool
                     bindTranslation = Vector3.Zero;
                 }
 
+                diagnostics.AppendLine(
+                    $"NODESET BIND SCALE: destination=0x{address:X4}; " +
+                    $"name=\"{nodeName}\"; " +
+                    $"bindScale=[{bindScale.X.ToString("G9", CultureInfo.InvariantCulture)}, " +
+                    $"{bindScale.Y.ToString("G9", CultureInfo.InvariantCulture)}, " +
+                    $"{bindScale.Z.ToString("G9", CultureInfo.InvariantCulture)}]; " +
+                    "animated scale will be composed multiplicatively.");
+
                 // Keep the existing BoneTrack type and bind-pose representation.
                 tracksByAddress.Add(
                     address,
@@ -1288,8 +1296,19 @@ namespace EvilWithin2Tool
                 translation += new Vector3(sample[translationOffset], sample[translationOffset + 1], sample[translationOffset + 2]);
             }
 
-            if (sample.Length == 10 && !float.IsNaN(sample[4]))
-                scale = new Vector3(sample[4], sample[5], sample[6]);
+            if (sample.Length == 10 &&
+                IsFinite(sample[4]) && IsFinite(sample[5]) && IsFinite(sample[6]))
+            {
+                // The native CompStream transform path adds 1.0 to each decoded
+                // scale component, making these values multiplicative factors.
+                // Keep the node's bind scale and apply the animation factor to it;
+                // assigning the factor directly would erase non-unit bind scales.
+                Vector3 scaleFactor = new Vector3(sample[4], sample[5], sample[6]);
+                scale = new Vector3(
+                    track.BindScale.X * scaleFactor.X,
+                    track.BindScale.Y * scaleFactor.Y,
+                    track.BindScale.Z * scaleFactor.Z);
+            }
         }
 
         private static Quaternion Multiply(Quaternion a, Quaternion b)
