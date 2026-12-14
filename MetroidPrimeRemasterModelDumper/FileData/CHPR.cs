@@ -791,7 +791,13 @@ namespace RetroStudioPlugin.Files.FileData
             public ushort DataOffset;
             public ushort Unk3;
             public uint Unk4;
-            public float Scale;
+            public float FrameRate;
+            // Compatibility alias; native CAnimCompStream calls this mFrameRate.
+            public float Scale
+            {
+                get => FrameRate;
+                set => FrameRate = value;
+            }
             public ushort Unk6;
             public uint Unk7;
             public ushort Unk8;
@@ -809,7 +815,7 @@ namespace RetroStudioPlugin.Files.FileData
                 DataOffset = reader.ReadUInt16();
                 Unk3 = reader.ReadUInt16();
                 Unk4 = reader.ReadUInt32();
-                Scale = reader.ReadSingle();
+                FrameRate = reader.ReadSingle();
                 Unk6 = reader.ReadUInt16();
                 Unk7 = reader.ReadUInt32();
                 Unk8 = reader.ReadUInt16();
@@ -852,7 +858,7 @@ namespace RetroStudioPlugin.Files.FileData
                     writer.Write(DataOffset);
                     writer.Write(Unk3);
                     writer.Write(Unk4);
-                    writer.Write(Scale);
+                    writer.Write(FrameRate);
                     writer.Write(Unk6);
                     writer.Write(Unk7);
                     writer.Write(Unk8);
