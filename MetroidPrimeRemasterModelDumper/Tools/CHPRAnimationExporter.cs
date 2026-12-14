@@ -434,9 +434,9 @@ namespace EvilWithin2Tool
                             keyframesByAddress.TryGetValue(
                                 addressTracks.Key, out CHPRCompStreamAnimation.TransformKeyframes sourceKeyframes);
 
-                            bool writeRotation = sourceKeyframes != null && sourceKeyframes.Rotation.Contains(sourceFrame);
-                            bool writeScale = sourceKeyframes != null && sourceKeyframes.Scale.Contains(sourceFrame);
-                            bool writeTranslation = sourceKeyframes != null && sourceKeyframes.Translation.Contains(sourceFrame);
+                            bool writeRotation = sourceKeyframes != null && sourceKeyframes.Rotation.BinarySearch(sourceFrame) >= 0;
+                            bool writeScale = sourceKeyframes != null && sourceKeyframes.Scale.BinarySearch(sourceFrame) >= 0;
+                            bool writeTranslation = sourceKeyframes != null && sourceKeyframes.Translation.BinarySearch(sourceFrame) >= 0;
 
                             foreach (BoneTrack track in addressTracks.Value)
                             {
