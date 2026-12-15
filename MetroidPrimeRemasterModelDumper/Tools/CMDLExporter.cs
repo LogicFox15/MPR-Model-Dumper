@@ -125,6 +125,9 @@ namespace EvilWithin2Tool
                 Console.WriteLine($"[CHPR] Added synthetic root.move above {existingRoots.Count} rig root(s) to represent the game-object root.");
             }
 
+            return bones;
+        }
+
         public static void Export(CMDL cmdl, string path, CHPR charProject = null, bool saveLODs = false, int characterInfoIndex = 0)
         {
             IOScene ioscene = new IOScene();
