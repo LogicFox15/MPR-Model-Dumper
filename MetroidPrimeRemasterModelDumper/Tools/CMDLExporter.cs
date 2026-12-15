@@ -101,10 +101,11 @@ namespace EvilWithin2Tool
                     parent.AddChild(bones[i]);
             }
 
-            // The absolute skeleton may omit root.move even though CompStream
-            // targets it by name. Add it only when AnimContext confirms it exists.
-            if (!firstBoneByName.ContainsKey("root.move") &&
-                HasAnimationNodeName(characterInfo, "root.move"))
+            // Blender cannot animate the armature object's transform as a bone channel.
+            // Keep a synthetic top-level root.move in every exported character rig so
+            // CompStream's game-object-root motion has a real joint to target. When the
+            // CHPR absolute skeleton already supplies a real root.move, keep that bone.
+            if (!firstBoneByName.ContainsKey("root.move"))
             {
                 IOBone rootMove = new IOBone
                 {
@@ -121,27 +122,8 @@ namespace EvilWithin2Tool
                     rootMove.AddChild(root);
 
                 bones.Insert(0, rootMove);
-                Console.WriteLine($"[CHPR] Added synthetic root.move above {existingRoots.Count} rig root(s).");
+                Console.WriteLine($"[CHPR] Added synthetic root.move above {existingRoots.Count} rig root(s) to represent the game-object root.");
             }
-
-            return bones;
-        }
-
-        private static bool HasAnimationNodeName(CHPR.CharacterInfo characterInfo, string targetName)
-        {
-            CHPR.SNodeSet nodeSet = characterInfo?.AnimContext?.NodeSet;
-            if (nodeSet?.NodeIDs == null || characterInfo.NamePool == null)
-                return false;
-
-            for (int i = 0; i < nodeSet.NodeIDs.Length; i++)
-            {
-                string nodeName = characterInfo.NamePool.GetString(nodeSet.NameSet, i);
-                if (string.Equals(nodeName, targetName, StringComparison.Ordinal))
-                    return true;
-            }
-
-            return false;
-        }
 
         public static void Export(CMDL cmdl, string path, CHPR charProject = null, bool saveLODs = false, int characterInfoIndex = 0)
         {
