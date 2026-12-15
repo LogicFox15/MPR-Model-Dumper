@@ -15,8 +15,10 @@ namespace EvilWithin2Tool
 {
     /// <summary>
     /// Bakes CHPR CompStream poses onto the named skeleton nodes in an already-exported glTF.
-    /// The per-frame bake preserves the game's frame samples instead of attempting to reproduce
-    /// CHPR's per-channel interpolation with glTF's different interpolation rules.
+    /// Rotation tracks include native 60 Hz update samples because the game uses normalized
+    /// quaternion interpolation while glTF LINEAR rotation channels use spherical interpolation.
+    /// Translation and scale retain their original source key times because their native
+    /// interpolation is linear.
     /// </summary>
     public static class CHPRAnimationExporter
     {
@@ -25,7 +27,8 @@ namespace EvilWithin2Tool
         private const float NativeTimeUnitsPerSecond = 60.0f;
         private const int MaxExportKeyframesPerClip = 200000;
         private const string AnimationScopeNote =
-            "Limitations: only CompStream skeletal TRS channels are baked. Sequence/Grid blending, " +
+            "Limitations: only CompStream skeletal TRS channels are baked. Rotation includes native 60 Hz " +
+            "update samples; translation and scale retain original channel key times. Sequence/Grid blending, " +
             "Pose.Floats/Ints/Flags, active-movement runtime application, events/actions/transitions/fades, " +
             "and additive-clip blending are not represented; additive clips are explicitly skipped.";
         // Keep glTF binary buffers below the 2 GiB merge limit while preserving a single rig and animation file.
@@ -235,7 +238,7 @@ namespace EvilWithin2Tool
                 Stopwatch clipTimer = Stopwatch.StartNew();
                 string gameNameForLog = entry.GameAnimationName ?? "(unresolved)";
                 Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
-                    $"(slot={entry.OutputSlot}, name=\"{gameNameForLog}\", entry={entryIndex}): beginning sparse keyframe export, " +
+                    $"(slot={entry.OutputSlot}, name=\"{gameNameForLog}\", entry={entryIndex}): beginning native update/keyframe export, " +
                     $"authoredFrames={clip.FrameCount}, nativeFrameRate={clip.FrameRate:G9}, " +
                     $"nativeDuration={nativeDurationFrames:G9} ticks, duration={durationSeconds:G9}s, streams={clip.Streams.Count}.");
 
@@ -326,6 +329,7 @@ namespace EvilWithin2Tool
                     var keyframesByAddress = new Dictionary<int, CHPRCompStreamAnimation.TransformKeyframes>();
                     var clipKeyframeFrames = new SortedSet<float>();
                     float terminalFrame = Math.Max(0, clip.FrameCount - 1);
+                    int nativeRotationUpdateSamples = 0;
 
                     foreach (int poseAddress in firstPose.Transforms.Keys)
                     {
@@ -367,11 +371,33 @@ namespace EvilWithin2Tool
                         }
                     }
 
+                    // The native graph advances its animation clock in 60 Hz update units.
+                    // CAnimCompStreamInst::Advance adds mFrameRate per update (quantized to
+                    // 1/1024), so capture each evaluated update position for rotations. This
+                    // preserves the native nlerp/two-step quaternion results at game update times.
+                    double nativeUpdateCount = nativeDurationFrames;
+                    if (nativeUpdateCount > MaxExportKeyframesPerClip)
+                        throw new InvalidDataException(
+                            $"Clip requires {nativeUpdateCount:G9} native update samples, exceeding the export safety limit of {MaxExportKeyframesPerClip}.");
+
+                    int nativeUpdateLimit = (int)Math.Ceiling(nativeUpdateCount);
+                    float nativeUpdatePosition = 0.0f;
+                    for (int updateIndex = 1; updateIndex < nativeUpdateLimit; updateIndex++)
+                    {
+                        nativeUpdatePosition = (float)(int)(
+                            (nativeUpdatePosition + clip.FrameRate) * 1024.0f + 0.5f) * 0.0009765625f;
+                        if (nativeUpdatePosition >= terminalFrame)
+                            break;
+
+                        if (clipKeyframeFrames.Add(nativeUpdatePosition))
+                            nativeRotationUpdateSamples++;
+                    }
+
                     if (clipKeyframeFrames.Count == 0)
-                        clipKeyframeFrames.Add(0);
+                        clipKeyframeFrames.Add(0.0f);
                     if (clipKeyframeFrames.Count > MaxExportKeyframesPerClip)
                         throw new InvalidDataException(
-                            $"Clip requires {clipKeyframeFrames.Count} source keyframes, exceeding the export safety limit of {MaxExportKeyframesPerClip}.");
+                            $"Clip requires {clipKeyframeFrames.Count} source/update sample positions, exceeding the export safety limit of {MaxExportKeyframesPerClip}.");
 
                     if (diagnosticsEnabled)
                     {
@@ -379,10 +405,11 @@ namespace EvilWithin2Tool
                         int scaleKeyCount = keyframesByAddress.Values.Sum(value => value.Scale.Count);
                         int translationKeyCount = keyframesByAddress.Values.Sum(value => value.Translation.Count);
                         diagnostics.AppendLine(
-                            $"  SPARSE KEYFRAME EXPORT: uniqueSourceFramePositions={clipKeyframeFrames.Count}; " +
-                            $"rotationKeys={rotationKeyCount}; scaleKeys={scaleKeyCount}; translationKeys={translationKeyCount}; " +
+                            $"  NATIVE UPDATE / SOURCE-KEY EXPORT: uniqueSamplePositions={clipKeyframeFrames.Count}; " +
+                            $"rotationSourceKeys={rotationKeyCount}; nativeRotationUpdateSamples={nativeRotationUpdateSamples}; " +
+                            $"scaleSourceKeys={scaleKeyCount}; translationSourceKeys={translationKeyCount}; " +
                             $"nativeTimeUnitsPerSecond={NativeTimeUnitsPerSecond:G0}; " +
-                            "only original channel key times plus terminal hold keys are written.");
+                            "rotations are evaluated at native update positions; translation/scale are written at source key times plus terminal holds.");
                     }
 
                     if (clipTracksByAddress.Count == 0)
@@ -416,8 +443,9 @@ namespace EvilWithin2Tool
                     int sampleIndex = 0;
                     foreach (float sourceFrame in clipKeyframeFrames)
                     {
-                        // Export the exact decoded source keyframe position. No half-frame or
-                        // fixed-rate samples are inserted by the exporter.
+                        // Evaluate at every encoded source key position and native update
+                        // position. Rotation is written at every position to preserve the
+                        // game's quaternion interpolation at its 60 Hz update samples.
                         float clipFrameTime = sourceFrame;
                         float timeSeconds = clipFrameTime /
                             (NativeTimeUnitsPerSecond * clip.FrameRate);
@@ -434,7 +462,7 @@ namespace EvilWithin2Tool
                             keyframesByAddress.TryGetValue(
                                 addressTracks.Key, out CHPRCompStreamAnimation.TransformKeyframes sourceKeyframes);
 
-                            bool writeRotation = sourceKeyframes != null && sourceKeyframes.Rotation.BinarySearch(sourceFrame) >= 0;
+                            bool writeRotation = true;
                             bool writeScale = sourceKeyframes != null && sourceKeyframes.Scale.BinarySearch(sourceFrame) >= 0;
                             bool writeTranslation = sourceKeyframes != null && sourceKeyframes.Translation.BinarySearch(sourceFrame) >= 0;
 
@@ -457,7 +485,7 @@ namespace EvilWithin2Tool
                             (sampleIndex + 1) % progressInterval == 0)
                         {
                             Console.WriteLine($"[CHPR] Clip {entryIndex + 1}/{animationEntries.Count} " +
-                                $"(slot={entry.OutputSlot}): exported source keyframe {sampleIndex + 1}/{clipKeyframeFrames.Count} " +
+                                $"(slot={entry.OutputSlot}): exported native/source sample {sampleIndex + 1}/{clipKeyframeFrames.Count} " +
                                 $"(clipFrame={clipFrameTime:G6}, time={timeSeconds:G6}s); " +
                                 $"activeAddresses={clipTracksByAddress.Count}, elapsed={clipTimer.Elapsed.TotalSeconds:0.00}s.");
                         }
