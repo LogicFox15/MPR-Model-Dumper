@@ -70,8 +70,8 @@ namespace DKCTF
             public int FrameBits { get; internal set; }
             // Last stream frame, not the clip's frame count: (clipFrameCount - 1) * Width.
             public int LastFrame { get; internal set; }
-            // Native x6_unknown nibble. The current keyframe decoder uses it as the changed-count width.
-            public int UnknownNibble { get; internal set; }
+            // Native SStreamInst::DequantFrame reads this as the bit width of the frame changed-count field.
+            public int ChangedCountBitWidth { get; internal set; }
             public int ConstantPoolIndex { get; internal set; }
             public int ChannelCount { get; internal set; }
             public int ValueBufferSize { get; internal set; }
@@ -97,7 +97,9 @@ namespace DKCTF
             public int Index { get; internal set; }
             public int ChannelCount { get; internal set; }
             public int Type { get; internal set; }
-            public bool Hold { get; internal set; }
+            // Native group bit 13: selects the initial stepped-data pass when false,
+            // or the terminal-frame stepped-data pass when true.
+            public bool FinalFrameUpdate { get; internal set; }
             public int ChannelBase { get; internal set; }
             public int ValueOffset { get; internal set; }
             public int ExtraCount { get; internal set; }
@@ -211,7 +213,7 @@ namespace DKCTF
                     HasActiveMoves = bits.Read(1) != 0,
                     Flag = bits.Read(1) != 0,
                     Width = checked((int)bits.Read(4)),
-                    UnknownNibble = checked((int)bits.Read(4)),
+                    ChangedCountBitWidth = checked((int)bits.Read(4)),
                     ConstantPoolIndex = checked((int)bits.Read(4))
                 };
 
@@ -228,7 +230,7 @@ namespace DKCTF
                 {
                     int channelCount = checked((int)bits.Read(10));
                     int type = checked((int)bits.Read(3));
-                    bool hold = bits.Read(1) != 0;
+                    bool finalFrameUpdate = bits.Read(1) != 0;
                     int extra = type == 3 ? checked((int)bits.Read(6)) : 0;
 
                     var group = new GroupInfo
@@ -236,7 +238,7 @@ namespace DKCTF
                         Index = g,
                         ChannelCount = channelCount,
                         Type = type,
-                        Hold = hold,
+                        FinalFrameUpdate = finalFrameUpdate,
                         ChannelBase = channelBase,
                         ValueOffset = valueOffset,
                         ExtraCount = extra

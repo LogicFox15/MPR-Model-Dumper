@@ -202,14 +202,14 @@ namespace DKCTF
                 List<int[]> firstUpdates = BuildDeltaLists(streamIndex, bits, 0);
                 ApplyUpdates(streamIndex, bits, firstUpdates);
 
-                var initialNonHoldUpdates = new List<int[]>();
+                var initialPassUpdates = new List<int[]>();
                 for (int g = 0; g < stream.Groups.Count; g++)
                 {
                     GroupInfo group = stream.Groups[g];
-                    if (!group.Hold && group.ChannelCount > 0)
-                        initialNonHoldUpdates.Add(AllChannels(g, group.ChannelCount));
+                    if (!group.FinalFrameUpdate && group.ChannelCount > 0)
+                        initialPassUpdates.Add(AllChannels(g, group.ChannelCount));
                 }
-                ApplyUpdates(streamIndex, bits, initialNonHoldUpdates);
+                ApplyUpdates(streamIndex, bits, initialPassUpdates);
                 bitPositions[streamIndex] = bits.PositionBits;
                 streamInitialized[streamIndex] = true;
             }
@@ -219,7 +219,7 @@ namespace DKCTF
                 StreamInfo stream = clip.Streams[streamIndex];
                 currentFrame[streamIndex]++;
                 var bits = new LsbBitReader(clip.RawCompStream, stream.BitstreamOffset, bitPositions[streamIndex]);
-                int updateCount = checked((int)bits.Read(stream.UnknownNibble));
+                int updateCount = checked((int)bits.Read(stream.ChangedCountBitWidth));
 
                 if (updateCount != 0)
                 {
@@ -230,7 +230,7 @@ namespace DKCTF
                         for (int g = 0; g < stream.Groups.Count; g++)
                         {
                             GroupInfo group = stream.Groups[g];
-                            if (group.Hold && group.ChannelCount > 0)
+                            if (group.FinalFrameUpdate && group.ChannelCount > 0)
                             {
                                 updates.Add(AllChannels(g, group.ChannelCount));
                                 for (int c = 0; c < group.ChannelCount; c++)

@@ -328,6 +328,7 @@ namespace EvilWithin2Tool
 
                     var keyframesByAddress = new Dictionary<int, CHPRCompStreamAnimation.TransformKeyframes>();
                     var clipKeyframeFrames = new SortedSet<float>();
+                    var keyframeTimeSeconds = new Dictionary<float, float>();
                     float terminalFrame = Math.Max(0, clip.FrameCount - 1);
                     int nativeRotationUpdateSamples = 0;
 
@@ -356,11 +357,23 @@ namespace EvilWithin2Tool
 
                         keyframesByAddress.Add(poseAddress, sourceKeyframes);
                         foreach (float frame in sourceKeyframes.Rotation)
+                        {
                             clipKeyframeFrames.Add(frame);
+                            keyframeTimeSeconds[frame] =
+                                frame / (NativeTimeUnitsPerSecond * clip.FrameRate);
+                        }
                         foreach (float frame in sourceKeyframes.Scale)
+                        {
                             clipKeyframeFrames.Add(frame);
+                            keyframeTimeSeconds[frame] =
+                                frame / (NativeTimeUnitsPerSecond * clip.FrameRate);
+                        }
                         foreach (float frame in sourceKeyframes.Translation)
+                        {
                             clipKeyframeFrames.Add(frame);
+                            keyframeTimeSeconds[frame] =
+                                frame / (NativeTimeUnitsPerSecond * clip.FrameRate);
+                        }
 
                         foreach (BoneTrack track in addressTracks)
                         {
@@ -391,10 +404,16 @@ namespace EvilWithin2Tool
 
                         if (clipKeyframeFrames.Add(nativeUpdatePosition))
                             nativeRotationUpdateSamples++;
+                        keyframeTimeSeconds[nativeUpdatePosition] =
+                            updateIndex / NativeTimeUnitsPerSecond;
                     }
 
                     if (clipKeyframeFrames.Count == 0)
+                    {
                         clipKeyframeFrames.Add(0.0f);
+                        keyframeTimeSeconds[0.0f] = 0.0f;
+                    }
+                    keyframeTimeSeconds[terminalFrame] = durationSeconds;
                     if (clipKeyframeFrames.Count > MaxExportKeyframesPerClip)
                         throw new InvalidDataException(
                             $"Clip requires {clipKeyframeFrames.Count} source/update sample positions, exceeding the export safety limit of {MaxExportKeyframesPerClip}.");
@@ -447,8 +466,9 @@ namespace EvilWithin2Tool
                         // position. Rotation is written at every position to preserve the
                         // game's quaternion interpolation at its 60 Hz update samples.
                         float clipFrameTime = sourceFrame;
-                        float timeSeconds = clipFrameTime /
-                            (NativeTimeUnitsPerSecond * clip.FrameRate);
+                        if (!keyframeTimeSeconds.TryGetValue(clipFrameTime, out float timeSeconds))
+                            timeSeconds = clipFrameTime /
+                                (NativeTimeUnitsPerSecond * clip.FrameRate);
                         CHPRCompStreamAnimation.Pose pose =
                             sourceFrame == 0 ? firstPose : player.Sample(clipFrameTime, constantPools);
 
@@ -1137,7 +1157,7 @@ namespace EvilWithin2Tool
                     diagnostics.AppendLine($"  Stream {stream.Index}: samplingBytecodeOffset=0x{stream.SamplingBytecodeOffset:X}; " +
                         $"bitstreamOffset=0x{stream.BitstreamOffset:X}; groups={stream.GroupCount}; channels={stream.ChannelCount}; " +
                         $"hasActiveMoves={stream.HasActiveMoves}; activeMoveCount={stream.ActiveMoves.Count}; flag={stream.Flag}; " +
-                        $"width={stream.Width}; frameBits={stream.FrameBits}; unknownNibble={stream.UnknownNibble}; " +
+                        $"width={stream.Width}; frameBits={stream.FrameBits}; changedCountBitWidth={stream.ChangedCountBitWidth}; " +
                         $"constantPoolIndex={stream.ConstantPoolIndex}; transformEntries={destinations.Count}; " +
                         $"distinctDestinations={destinations.Distinct().Count()}; destinations=[{FormatDestinationList(destinations)}].");
                     foreach (CHPRCompStreamAnimation.ActiveMoveRecord move in stream.ActiveMoves)
@@ -1364,8 +1384,6 @@ namespace EvilWithin2Tool
             diagnostics.AppendLine("  Existing exact-full-address matching logic was not changed by this diagnostic pass.");
         }
 
-        private const int MaxBlenderIdNameLength = 63;
-
         private static void EnsureTerminalHoldKey(List<float> keyframes, float terminalFrame)
         {
             if (keyframes == null)
@@ -1380,48 +1398,13 @@ namespace EvilWithin2Tool
 
         private static string BuildAnimationName(CHPR.AnimationArrayEntry entry, int entryIndex)
         {
-            // Keep the slot first, followed by the actual game clip name. Blender ID
-            // names are limited, so keep the complete name <= 63 ASCII characters.
-            string prefix = entry.OutputSlot.ToString("D3") + "_";
-            string gameName = SanitizeAnimationName(entry.GameAnimationName);
+            // Keep the real game clip name intact. glTF permits full names; do not
+            // truncate or sanitize the authored string when exporting the animation.
+            string gameName = entry.GameAnimationName;
             if (string.IsNullOrWhiteSpace(gameName))
                 gameName = $"entry{entryIndex:D3}";
 
-            int suffixLimit = Math.Max(1, MaxBlenderIdNameLength - prefix.Length);
-            if (gameName.Length > suffixLimit)
-                gameName = gameName.Substring(0, suffixLimit).TrimEnd('_', '-', '.');
-
-            if (gameName.Length == 0)
-                gameName = $"e{entryIndex:D3}";
-
-            return prefix + gameName;
-        }
-
-        private static string SanitizeAnimationName(string name)
-        {
-            if (string.IsNullOrWhiteSpace(name))
-                return string.Empty;
-
-            var chars = new char[name.Length];
-            int length = 0;
-            bool previousUnderscore = false;
-
-            foreach (char c in name)
-            {
-                bool safe = (c >= 'A' && c <= 'Z') ||
-                    (c >= 'a' && c <= 'z') ||
-                    (c >= '0' && c <= '9') ||
-                    c == '_' || c == '-' || c == '.';
-
-                char output = safe ? c : '_';
-                if (output == '_' && previousUnderscore)
-                    continue;
-
-                chars[length++] = output;
-                previousUnderscore = output == '_';
-            }
-
-            return new string(chars, 0, length).Trim('_', '-', '.');
+            return entry.OutputSlot.ToString("D3") + "_" + gameName;
         }
 
         private static void ApplySample(BoneTrack track, float[] sample, out Vector3 translation, out Quaternion rotation, out Vector3 scale)
