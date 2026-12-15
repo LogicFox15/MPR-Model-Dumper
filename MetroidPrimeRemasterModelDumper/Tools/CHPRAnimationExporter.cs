@@ -925,7 +925,7 @@ namespace EvilWithin2Tool
             }
 
             Directory.CreateDirectory(rawDiagnosticsDirectory);
-            string safeName = SanitizeAnimationName(gameName);
+            string safeName = SanitizeDiagnosticFileName(gameName);
             if (string.IsNullOrWhiteSpace(safeName)) safeName = "unresolved";
             if (safeName.Length > 40) safeName = safeName.Substring(0, 40);
             string fileName = $"entry_{entryIndex:D4}_slot_{outputSlot:D4}_{safeName}.compstream.bin";
@@ -1405,6 +1405,33 @@ namespace EvilWithin2Tool
                 gameName = $"entry{entryIndex:D3}";
 
             return entry.OutputSlot.ToString("D3") + "_" + gameName;
+        }
+
+        private static string SanitizeDiagnosticFileName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return string.Empty;
+
+            var chars = new char[name.Length];
+            int length = 0;
+            bool previousUnderscore = false;
+
+            foreach (char c in name)
+            {
+                bool safe = (c >= 'A' && c <= 'Z') ||
+                    (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') ||
+                    c == '_' || c == '-' || c == '.';
+
+                char output = safe ? c : '_';
+                if (output == '_' && previousUnderscore)
+                    continue;
+
+                chars[length++] = output;
+                previousUnderscore = output == '_';
+            }
+
+            return new string(chars, 0, length).Trim('_', '-', '.');
         }
 
         private static void ApplySample(BoneTrack track, float[] sample, out Vector3 translation, out Quaternion rotation, out Vector3 scale)
