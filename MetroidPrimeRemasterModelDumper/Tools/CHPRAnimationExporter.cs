@@ -324,8 +324,8 @@ namespace EvilWithin2Tool
                     }
 
                     var keyframesByAddress = new Dictionary<int, CHPRCompStreamAnimation.TransformKeyframes>();
-                    var clipKeyframeFrames = new SortedSet<int>();
-                    int terminalFrame = Math.Max(0, clip.FrameCount - 1);
+                    var clipKeyframeFrames = new SortedSet<float>();
+                    float terminalFrame = Math.Max(0, clip.FrameCount - 1);
 
                     foreach (int poseAddress in firstPose.Transforms.Keys)
                     {
@@ -351,11 +351,11 @@ namespace EvilWithin2Tool
                         EnsureTerminalHoldKey(sourceKeyframes.Translation, terminalFrame);
 
                         keyframesByAddress.Add(poseAddress, sourceKeyframes);
-                        foreach (int frame in sourceKeyframes.Rotation)
+                        foreach (float frame in sourceKeyframes.Rotation)
                             clipKeyframeFrames.Add(frame);
-                        foreach (int frame in sourceKeyframes.Scale)
+                        foreach (float frame in sourceKeyframes.Scale)
                             clipKeyframeFrames.Add(frame);
-                        foreach (int frame in sourceKeyframes.Translation)
+                        foreach (float frame in sourceKeyframes.Translation)
                             clipKeyframeFrames.Add(frame);
 
                         foreach (BoneTrack track in addressTracks)
@@ -414,7 +414,7 @@ namespace EvilWithin2Tool
 
                     int progressInterval = Math.Max(1, clipKeyframeFrames.Count / 10);
                     int sampleIndex = 0;
-                    foreach (int sourceFrame in clipKeyframeFrames)
+                    foreach (float sourceFrame in clipKeyframeFrames)
                     {
                         // Export the exact decoded source keyframe position. No half-frame or
                         // fixed-rate samples are inserted by the exporter.
@@ -1338,7 +1338,7 @@ namespace EvilWithin2Tool
 
         private const int MaxBlenderIdNameLength = 63;
 
-        private static void EnsureTerminalHoldKey(List<int> keyframes, int terminalFrame)
+        private static void EnsureTerminalHoldKey(List<float> keyframes, float terminalFrame)
         {
             if (keyframes == null)
                 throw new ArgumentNullException(nameof(keyframes));
@@ -1426,15 +1426,11 @@ namespace EvilWithin2Tool
             if (sample.Length == 10 &&
                 IsFinite(sample[4]) && IsFinite(sample[5]) && IsFinite(sample[6]))
             {
-                // The native CompStream transform path adds 1.0 to each decoded
-                // scale component, making these values multiplicative factors.
-                // Keep the node's bind scale and apply the animation factor to it;
-                // assigning the factor directly would erase non-unit bind scales.
-                Vector3 scaleFactor = new Vector3(sample[4], sample[5], sample[6]);
-                scale = new Vector3(
-                    track.BindScale.X * scaleFactor.X,
-                    track.BindScale.Y * scaleFactor.Y,
-                    track.BindScale.Z * scaleFactor.Z);
+                // Native tween_scale_for_coords adds 1.0 to the decoded scale
+                // channels. The relative-bone solver then copies those resulting
+                // coordinate scale components directly; it does not multiply them
+                // by the node's local bind scale.
+                scale = new Vector3(sample[4], sample[5], sample[6]);
             }
         }
 

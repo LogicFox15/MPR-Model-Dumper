@@ -64,9 +64,11 @@ namespace DKCTF
             public bool HasActiveMoves { get; internal set; }
             // Native SStreamInfo::mFlag; its runtime meaning is not established.
             public bool Flag { get; internal set; }
-            // Native SStreamInfo::mWidth. This is a per-stream bit-width field, not a time multiplier.
+            // Native SStreamInfo::mWidth. tween_solve multiplies clip time by this value
+            // before evaluating the stream's frame data.
             public int Width { get; internal set; }
             public int FrameBits { get; internal set; }
+            // Last stream frame, not the clip's frame count: (clipFrameCount - 1) * Width.
             public int LastFrame { get; internal set; }
             // Native x6_unknown nibble. The current keyframe decoder uses it as the changed-count width.
             public int UnknownNibble { get; internal set; }
@@ -213,10 +215,10 @@ namespace DKCTF
                     ConstantPoolIndex = checked((int)bits.Read(4))
                 };
 
-                stream.LastFrame = clip.FrameCount == 0 ? 0 : clip.FrameCount - 1;
                 stream.FrameBits = clip.FrameCount == 0
                     ? 0
                     : checked((clip.FrameCount - 1) * stream.Width);
+                stream.LastFrame = stream.FrameBits;
                 parsedGroupCount = checked(parsedGroupCount + stream.GroupCount);
 
                 int channelBase = 0;

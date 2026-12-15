@@ -21,7 +21,8 @@ namespace DKCTF
             public Dictionary<int, float> Floats { get; } = new Dictionary<int, float>();
             public Dictionary<int, int> Ints { get; } = new Dictionary<int, int>();
 
-            // Source keyframe times for each transform property, expressed in CompStream frame units.
+            // Source keyframe times for each transform property, expressed in clip-frame units.
+            // Each stream's native frame positions are divided by its mWidth multiplier.
             public Dictionary<int, TransformKeyframes> TransformKeyframes { get; } =
                 new Dictionary<int, TransformKeyframes>();
 
@@ -31,9 +32,9 @@ namespace DKCTF
 
         public sealed class TransformKeyframes
         {
-            public List<int> Rotation { get; } = new List<int>();
-            public List<int> Scale { get; } = new List<int>();
-            public List<int> Translation { get; } = new List<int>();
+            public List<float> Rotation { get; } = new List<float>();
+            public List<float> Scale { get; } = new List<float>();
+            public List<float> Translation { get; } = new List<float>();
         }
 
         public static Player CreatePlayer(ParsedClip clip)
@@ -130,12 +131,18 @@ namespace DKCTF
                         InitializeStream(s);
                 }
 
+                float clipTime = Math.Max(0.0f, Math.Min(
+                    clipFrameTime, Math.Max(0, clip.FrameCount - 1)));
+
                 for (int s = 0; s < clip.Streams.Count; s++)
                 {
                     StreamInfo stream = clip.Streams[s];
-                    // Native mWidth contributes to mFrameBits; it is not a stream time multiplier.
-                    // All streams are sampled on the same authored clip-frame timeline.
-                    float streamTime = Math.Max(0.0f, Math.Min(clipFrameTime, stream.LastFrame));
+
+                    // Native NAnimOp::tween_solve computes:
+                    // streamTime = clipTime * (SStreamInfo::mWidth).
+                    // FrameBits/LastFrame is the maximum position on that stream timeline.
+                    float streamTime = clipTime * stream.Width;
+                    streamTime = Math.Max(0.0f, Math.Min(streamTime, stream.LastFrame));
                     SeekStream(s, (int)Math.Floor(streamTime));
 
                     float[] pool = overridePool ?? ResolvePool(stream.ConstantPoolIndex, constantPools);
@@ -317,17 +324,27 @@ namespace DKCTF
                     frames.Insert(~insertionIndex, frame);
             }
 
-            private List<int> GetReferenceKeyframes(int streamIndex, int reference)
+            private List<float> GetReferenceKeyframes(int streamIndex, int reference)
             {
                 if ((reference & 0x8000) == 0)
-                    return new List<int> { 0 };
+                    return new List<float> { 0.0f };
 
                 StreamInfo stream = clip.Streams[streamIndex];
                 int groupIndex = (reference >> 10) & 15;
                 int channel = reference & 0x3FF;
                 GroupInfo group = GetSamplingGroup(stream, groupIndex);
                 ValidateGroupChannel(group, channel, streamIndex);
-                return new List<int>(channelKeyframeFrames[streamIndex][group.ChannelBase + channel]);
+
+                // The decoder stores native stream-frame indices. Export key times
+                // in clip-frame coordinates so the exporter can convert them to seconds.
+                if (stream.Width <= 0)
+                    return new List<float> { 0.0f };
+
+                var result = new List<float>(
+                    channelKeyframeFrames[streamIndex][group.ChannelBase + channel].Count);
+                foreach (int streamFrame in channelKeyframeFrames[streamIndex][group.ChannelBase + channel])
+                    result.Add(streamFrame / (float)stream.Width);
+                return result;
             }
 
             private TransformKeyframes BuildTransformKeyframes(
@@ -337,7 +354,7 @@ namespace DKCTF
                 result.Rotation.AddRange(GetReferenceKeyframes(streamIndex, rotationReference));
                 result.Scale.AddRange(hasScale
                     ? GetReferenceKeyframes(streamIndex, scaleReference)
-                    : new List<int> { 0 });
+                    : new List<float> { 0.0f });
                 result.Translation.AddRange(GetReferenceKeyframes(streamIndex, translationReference));
                 return result;
             }
