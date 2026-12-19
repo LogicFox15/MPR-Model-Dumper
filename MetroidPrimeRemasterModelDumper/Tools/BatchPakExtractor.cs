@@ -260,7 +260,7 @@ namespace MetroidPrimeRemasterModelDumper
             var txtr = new TXTR(Entry.FileData);
             string textureName = Entry.AssetEntry.FileID.ToString();
 
-            bool isCubemap = txtr.TextureHeader.Type == 3;
+            bool isCubemap = txtr.TextureHeader.Type == 3 || txtr.TextureHeader.Type == 8;
 
             bool isLightmap =
                 txtr.TextureHeader.Format == 81 ||
@@ -268,9 +268,12 @@ namespace MetroidPrimeRemasterModelDumper
 
             bool useDds = isCubemap || isLightmap;
 
-            string folder = Path.Combine(Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath));
+            string folder = Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath);
+            bool pngUsesLayerFolder = !useDds && PngTextureExporter.RequiresLayerFolder(txtr);
 
-            if (makeFolders && txtr.TextureHeader.Type >= 2)
+            // Layered PNG textures create their own per-texture folders.
+            // Retain TXTR2's folder behavior for DDS assets and single-image textures.
+            if (makeFolders && txtr.TextureHeader.Type >= 2 && !pngUsesLayerFolder)
             {
                 folder = Path.Combine(folder, textureName);
             }
@@ -283,26 +286,31 @@ namespace MetroidPrimeRemasterModelDumper
                 Console.WriteLine($"Exporting {textureName} " + $"Format={txtr.TextureHeader.Format} " + $"Type={txtr.TextureHeader.Type} " + $"Layers={txtr.TextureHeader.Depth} " + $"Cubemap={isCubemap} " + $"Lightmap={isLightmap} " + $"Output={extension}");
                 if (useDds)
                 {
-                    DdsTextureExporter.Export(txtr, outputPath, true);
+                    DdsTextureExporter.Export(txtr, outputPath, false);
                 }
                 else
                 {
                     ExportToPng(outputPath, txtr);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                if (!File.Exists(AppContext.BaseDirectory + "/ErroredTextures.txt"))
-                {
-                    string brokenTex = textureName + "     Format: " + txtr.TextureHeader.Format;
-                    File.WriteAllText(AppContext.BaseDirectory + "/ErroredTextures.txt", brokenTex);
-                }
-                else
-                {
-                    string brokenTexCont = Environment.NewLine + textureName + "     Format: " + txtr.TextureHeader.Format;
-                    File.AppendAllText(AppContext.BaseDirectory + "/ErroredTextures.txt", brokenTexCont);
-                }
-                File.WriteAllBytes(Path.Combine(folder, $"{textureName}" + ".bin"), txtr.BufferData);
+                string errorPath = Path.Combine(AppContext.BaseDirectory, "ErroredTextures.txt");
+                string errorReport =
+                    $"{Environment.NewLine}Texture: {textureName}" +
+                    $"{Environment.NewLine}Format: {txtr.TextureHeader.Format}" +
+                    $"{Environment.NewLine}Type: {txtr.TextureHeader.Type}" +
+                    $"{Environment.NewLine}Dimensions: {txtr.TextureHeader.Width}x{txtr.TextureHeader.Height}x{txtr.TextureHeader.Depth}" +
+                    $"{Environment.NewLine}Mip count: {txtr.MipSizes?.Length ?? 0}" +
+                    $"{Environment.NewLine}{ex}{Environment.NewLine}";
+                File.AppendAllText(errorPath, errorReport);
+
+                Console.WriteLine($"Texture export failed for {textureName}: {ex.Message}");
+
+                // Preserve the raw decompressed GPU payload for later inspection.
+                File.WriteAllBytes(
+                    Path.Combine(folder, $"{textureName}.bin"),
+                    txtr.BufferData ?? Array.Empty<byte>());
             }
         }
         #endregion
@@ -385,31 +393,7 @@ namespace MetroidPrimeRemasterModelDumper
         #region Image Handling
         static void ExportToPng(string outputPath, TXTR txtr)
         {
-            // Type 2 = 3D Texture. If it is 3D, use Depth. Otherwise, Depth is 1.
-            uint actualDepth = txtr.TextureHeader.Type == 2 ? txtr.TextureHeader.Depth : 1;
-            //byte[] linearData = TXTR.Deswizzle(txtr.TextureHeader, txtr.BufferData);
-
-            Console.WriteLine("Texture Size: " + txtr.TextureSize.ToString());
-
-            GenericTextureBase genericTexture = new GenericTextureBase();
-
-            genericTexture.Width = txtr.TextureHeader.Width;
-            genericTexture.Height = txtr.TextureHeader.Height;
-            genericTexture.Depth = actualDepth;
-            genericTexture.MipCount = (uint)txtr.MipSizes.Length;
-            genericTexture.ImageFormat = new ImageFormat(TXTR.FormatList[txtr.TextureHeader.Format]);
-            genericTexture.PlatformSwizzle = new PlatformSwizzleSwitch();
-            genericTexture.Data = txtr.BufferData;
-
-
-            bool layered = txtr.TextureHeader.Type == 3 || txtr.TextureHeader.Type >= 4;
-
-            if (txtr.TextureHeader.Type >= 2)
-            {
-                genericTexture.ArrayCount = txtr.TextureHeader.Depth;
-            }
-
-            genericTexture.Export(outputPath);
+            PngTextureExporter.Export(txtr, outputPath);
         }
 
         static void ExportLTPBToPng(string outputPath, TXTR txtr)
@@ -471,7 +455,7 @@ namespace MetroidPrimeRemasterModelDumper
             try
             {
                 Console.WriteLine($"Exporting {textureName} " + $"Format={txtr.TextureHeader.Format} " + $"Type={txtr.TextureHeader.Type} " + $"Layers={txtr.TextureHeader.Depth}");
-                DdsTextureExporter.Export(txtr, outputPath, true);
+                DdsTextureExporter.Export(txtr, outputPath, false);
                 Console.WriteLine($"Finished DDS export: {outputPath}");
             }
             catch (Exception ex)
