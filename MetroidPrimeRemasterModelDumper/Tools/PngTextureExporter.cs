@@ -185,17 +185,42 @@ namespace DKCTF
                     ? GetPitchLinearMipData(texture, mip)
                     : ((PlatformSwizzleSwitch)volume.PlatformSwizzle).Deswizzle(volume, 0, mip);
 
-                int bytesPerSlice = checked((int)imageFormat.GetSize(mipWidth, mipHeight));
-                int expectedMipSize = checked(bytesPerSlice * (int)mipDepth);
+                // HEAD.MipSizes stores the actual encoded payload size for this
+                // complete mip level. Divide by its Z depth to get one slice.
+                //
+                // Do not use ImageFormat.GetSize() here: the pinned ImageLibrary
+                // version calculates ASTC size using BitsPerPixel (128) as bytes
+                // per block, overestimating ASTC payloads by 8x.
+                uint mipPayloadSize = texture.MipSizes[mip];
+                if (mipDepth == 0 || mipPayloadSize % mipDepth != 0)
+                {
+                    throw new InvalidDataException(
+                        $"3D texture mip {mip} has an invalid payload size. " +
+                        $"Mip payload is {mipPayloadSize} bytes for depth {mipDepth}.");
+                }
+
+                uint bytesPerSliceValue = mipPayloadSize / mipDepth;
+                if (bytesPerSliceValue == 0 || bytesPerSliceValue > int.MaxValue ||
+                    mipPayloadSize > int.MaxValue)
+                {
+                    throw new InvalidDataException(
+                        $"3D texture mip {mip} has an unsupported slice/payload size: " +
+                        $"{bytesPerSliceValue} bytes per slice, {mipPayloadSize} bytes total.");
+                }
+
+                int bytesPerSlice = (int)bytesPerSliceValue;
+                int expectedMipSize = (int)mipPayloadSize;
 
                 if (mipData.Length < expectedMipSize)
                 {
                     throw new InvalidDataException(
-                        $"3D texture mip {mip} is incomplete. Expected {expectedMipSize} bytes " +
-                        $"for {mipDepth} slices, but deswizzling produced {mipData.Length} bytes.");
+                        $"3D texture mip {mip} is incomplete. TXTR HEAD specifies " +
+                        $"{expectedMipSize} bytes ({bytesPerSlice} bytes per slice, " +
+                        $"{mipDepth} slices), but deswizzling produced {mipData.Length} bytes.");
                 }
 
                 // Some deswizzle implementations return trailing alignment bytes.
+                // HEAD.MipSizes is authoritative for the logical payload length.
                 if (mipData.Length != expectedMipSize)
                     Array.Resize(ref mipData, expectedMipSize);
 
