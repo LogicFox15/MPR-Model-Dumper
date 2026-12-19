@@ -89,7 +89,6 @@ namespace DKCTF
 
             return new GenericTextureBase
             {
-                Name = Path.GetFileNameWithoutExtension(texture.TextureHeader.Type.ToString()),
                 Width = texture.TextureHeader.Width,
                 Height = texture.TextureHeader.Height,
                 Depth = depth,
