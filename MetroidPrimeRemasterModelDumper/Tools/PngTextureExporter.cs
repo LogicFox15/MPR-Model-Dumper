@@ -9,8 +9,8 @@ namespace DKCTF
     /// <summary>
     /// Exports PNG-based TXTR assets as individual 2D images.
     ///
-    /// 3D textures are deswizzled one mip at a time and each Z slice is
-    /// decoded independently. 2D/1D array textures are exported one layer
+    /// 3D textures export their full-resolution mip (mip 0) as individual
+    /// Z slices. 2D/1D array textures are exported one layer
     /// per PNG. DDS-selected cubemaps and lightmaps are handled elsewhere.
     /// </summary>
     internal static class PngTextureExporter
@@ -26,7 +26,7 @@ namespace DKCTF
 
             uint type = texture.TextureHeader.Type;
 
-            // A volume is always exported as one folder of mip/slice images.
+            // A volume is always exported as one folder of full-resolution slices.
             if (type == 2)
                 return true;
 
