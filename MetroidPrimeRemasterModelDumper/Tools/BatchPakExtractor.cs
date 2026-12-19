@@ -368,17 +368,28 @@ namespace MetroidPrimeRemasterModelDumper
             {
                 var bundle = ltpb.lightProbeBundles[i];
                 string textureName = $"{lightProbeName}_{i:D4}";
-                string path = Path.Combine(folder, $"{textureName}.txtr.png");
+                bool isCubemap = bundle.texture.TextureHeader.Type == 3 ||
+                                  bundle.texture.TextureHeader.Type == 8;
+                bool isLightmap = bundle.texture.TextureHeader.Format == 81 ||
+                                  bundle.texture.TextureHeader.Format == 82;
+                bool useDds = isCubemap || isLightmap;
+                string extension = useDds ? ".dds" : ".png";
+                string path = Path.Combine(folder, $"{textureName}.txtr{extension}");
 
                 try
                 {
-                    ExportLTPBToPng(path, bundle.texture);
+                    if (useDds)
+                        DdsTextureExporter.Export(bundle.texture, path, false);
+                    else
+                        ExportLTPBToPng(path, bundle.texture);
                 }
-                catch
+                catch (Exception ex)
                 {
                     File.AppendAllText(
                         Path.Combine(folder, "ErroredTextures.txt"),
-                        $"{Environment.NewLine}{textureName}     Format: {bundle.texture.TextureHeader.Format}");
+                        $"{Environment.NewLine}{textureName}     " +
+                        $"Format: {bundle.texture.TextureHeader.Format}     " +
+                        $"Type: {bundle.texture.TextureHeader.Type}{Environment.NewLine}{ex}");
                     File.WriteAllBytes(
                         Path.Combine(folder, $"{textureName}.bin"),
                         bundle.texture.BufferData ?? Array.Empty<byte>());
@@ -398,35 +409,7 @@ namespace MetroidPrimeRemasterModelDumper
 
         static void ExportLTPBToPng(string outputPath, TXTR txtr)
         {
-            // Type 2 = 3D Texture. If it is 3D, use Depth. Otherwise, Depth is 1.
-            uint actualDepth = txtr.TextureHeader.Type == 2 ? txtr.TextureHeader.Depth : 1;
-            //byte[] linearData = TXTR.Deswizzle(txtr.TextureHeader, txtr.BufferData);
-
-            Console.WriteLine("Texture Size: " + txtr.TextureSize.ToString());
-
-            GenericTextureBase genericTexture = new GenericTextureBase();
-
-            genericTexture.Width = txtr.TextureHeader.Width;
-            genericTexture.Height = txtr.TextureHeader.Height;
-            genericTexture.Depth = actualDepth;
-            genericTexture.MipCount = (uint)txtr.MipSizes.Length;
-            genericTexture.ImageFormat = new ImageFormat(TXTR.FormatList[txtr.TextureHeader.Format]);
-            genericTexture.PlatformSwizzle = new PlatformSwizzleSwitch();
-            genericTexture.Data = txtr.BufferData;
-
-
-            if (txtr.TextureHeader.Type == 3)
-            {
-                genericTexture.ArrayCount = 6;
-            }
-
-            if (txtr.TextureHeader.Type >= 4)
-            {
-                Console.WriteLine("Found a 3D texture. Type " + txtr.TextureHeader.Type + ".");
-                genericTexture.ArrayCount = txtr.TextureHeader.Depth;
-            }
-
-            genericTexture.Export(outputPath);
+            PngTextureExporter.Export(txtr, outputPath);
         }
 
         static void ExtractTXTRDDS(Stream stream, FileEntry Entry, PAK pak, bool useLayerFolders)
