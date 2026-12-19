@@ -1,6 +1,5 @@
 using ImageLibrary;
 using ImageLibrary.PlatformSwizzle;
-using ImageLibrary.PlatformSwizzle.Algorithms.Switch;
 using SixLabors.ImageSharp;
 using System;
 using System.IO;
@@ -96,7 +95,12 @@ namespace DKCTF
                 MipCount = checked((uint)texture.MipSizes.Length),
                 Type = textureType,
                 ImageFormat = imageFormat,
-                PlatformSwizzle = swizzle,
+                // The pinned ImageLibrary's per-surface Switch deswizzler is
+                // block-linear. Pitch-linear TXTR payloads are already linear,
+                // so let the base platform expose the encoded surface bytes.
+                PlatformSwizzle = texture.TextureHeader.TileMode == 1
+                    ? new PlatformSwizzleBase()
+                    : swizzle,
                 Data = texture.BufferData
             };
         }
