@@ -443,49 +443,118 @@ namespace MetroidPrimeRemasterModelDumper
         #region Texture
         static void ExtractTXTR(Stream stream, FileEntry Entry, PAK pak)
         {
-            var txtr = new TXTR(Entry.FileData);
             string textureName = Entry.AssetEntry.FileID.ToString();
-
-            bool isCubemap = txtr.TextureHeader.Type == 3;
-
-            bool isLightmap = txtr.TextureHeader.Format == 81 || txtr.TextureHeader.Format == 82;
-
-            bool useDds = isCubemap || isLightmap;
-
-            string folder = Path.Combine(Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath));
-
-            if (makeFolders && (txtr.TextureHeader.Type == 3 || txtr.TextureHeader.Type >= 4))
-            {
-                folder = Path.Combine(folder, textureName);
-            }
-            Directory.CreateDirectory(folder);
-            string extension = useDds ? ".dds" : ".png";
-            string outputPath = Path.Combine(folder, textureName + extension);
+            string folder = Path.GetFileNameWithoutExtension(pak.FileInfo.FilePath);
+            TXTR txtr = null;
+            string stage = "Parsing TXTR chunks and decompressing the GPU payload";
 
             try
             {
-                Console.WriteLine($"Exporting {textureName} Format={txtr.TextureHeader.Format} Type={txtr.TextureHeader.Type} Layers={txtr.TextureHeader.Depth} Cubemap={isCubemap} Lightmap={isLightmap} Output={extension}");
+                // Keep construction inside the try: Prime 4 TXTR parsing and
+                // its two-buffer GPU reconstruction can fail before export starts.
+                txtr = new TXTR(Entry.FileData);
+
+                stage = "Reading TXTR metadata and selecting the output format";
+
+                bool isCubemap =
+                    txtr.TextureHeader.Type == 3 ||
+                    txtr.TextureHeader.Type == 8;
+
+                bool isLightmap =
+                    txtr.TextureHeader.Format == 81 ||
+                    txtr.TextureHeader.Format == 82;
+
+                bool useDds = isCubemap || isLightmap;
+                bool pngUsesLayerFolder = !useDds &&
+                    PngTextureExporter.RequiresLayerFolder(txtr);
+
+                if (makeFolders &&
+                    (txtr.TextureHeader.Type == 3 ||
+                     txtr.TextureHeader.Type == 8 ||
+                     txtr.TextureHeader.Type >= 4 ||
+                     pngUsesLayerFolder))
+                {
+                    folder = Path.Combine(folder, textureName);
+                }
+
+                Directory.CreateDirectory(folder);
+                string extension = useDds ? ".dds" : ".png";
+                string outputPath = Path.Combine(folder, textureName + extension);
+
+                Console.WriteLine(
+                    $"Exporting {textureName} " +
+                    $"Format={txtr.TextureHeader.Format} " +
+                    $"Type={txtr.TextureHeader.Type} " +
+                    $"Dimensions={txtr.TextureHeader.Width}x{txtr.TextureHeader.Height}x{txtr.TextureHeader.Depth} " +
+                    $"Mips={txtr.MipSizes?.Length ?? 0} " +
+                    $"Layers/Depth={txtr.TextureHeader.Depth} " +
+                    $"Cubemap={isCubemap} Lightmap={isLightmap} Output={extension}");
+
                 if (useDds)
                 {
-                    DdsTextureExporter.Export(txtr, outputPath, true);
+                    stage = "Deswizzling Prime 4 GPU data and writing DDS";
+                    // Keep cubemaps as a single six-face DDS; do not emit face files.
+                    DdsTextureExporter.Export(txtr, outputPath, false);
+                }
+                else if (txtr.TextureHeader.Type == 2)
+                {
+                    stage = "Deswizzling the 3D volume and writing full-resolution slice PNGs";
+                    PngTextureExporter.ExportVolumeSlices(txtr, outputPath);
                 }
                 else
                 {
+                    stage = "Deswizzling/decoding the texture and writing PNG";
                     ExportTXTRToPng(outputPath, txtr, Entry);
                 }
             }
             catch (Exception ex)
             {
-                string errorText = $"{textureName}     Format: {txtr.TextureHeader.Format}     Type: {txtr.TextureHeader.Type}     Depth/Layers: {txtr.TextureHeader.Depth}{Environment.NewLine}" + ex + Environment.NewLine;
+                string errorPath = Path.Combine(AppContext.BaseDirectory, "ErroredTextures.txt");
+                string errorText =
+                    $"{Environment.NewLine}Texture: {textureName}" +
+                    $"{Environment.NewLine}Stage: {stage}";
 
-                File.AppendAllText(AppContext.BaseDirectory + "/ErroredTextures.txt", errorText);
+                if (txtr?.TextureHeader != null)
+                {
+                    errorText +=
+                        $"{Environment.NewLine}Format: {txtr.TextureHeader.Format}" +
+                        $"{Environment.NewLine}Type: {txtr.TextureHeader.Type}" +
+                        $"{Environment.NewLine}Dimensions: {txtr.TextureHeader.Width}x{txtr.TextureHeader.Height}x{txtr.TextureHeader.Depth}" +
+                        $"{Environment.NewLine}Mip count: {txtr.MipSizes?.Length ?? 0}" +
+                        $"{Environment.NewLine}Mip sizes: {(txtr.MipSizes == null ? "unavailable" : string.Join(", ", txtr.MipSizes))}" +
+                        $"{Environment.NewLine}Decompressed GPU payload: {(txtr.BufferData == null ? "unavailable" : txtr.BufferData.Length + " bytes")}";
+                }
+                else
+                {
+                    errorText += $"{Environment.NewLine}TXTR header unavailable; parsing did not complete.";
+                }
 
-                Console.WriteLine();
-                Console.WriteLine($"Texture export FAILED for {textureName}");
-                Console.WriteLine(ex);
-                Console.WriteLine();
+                errorText += $"{Environment.NewLine}{ex}{Environment.NewLine}";
 
-                File.WriteAllBytes(Path.Combine(folder, $"{textureName}.bin"), txtr.BufferData ?? Array.Empty<byte>());
+                try
+                {
+                    File.AppendAllText(errorPath, errorText);
+                }
+                catch (Exception logException)
+                {
+                    Console.WriteLine($"Could not write TXTR error report: {logException}");
+                }
+
+                Console.WriteLine($"Texture export failed for {textureName} during '{stage}': {ex}");
+
+                if (txtr?.BufferData != null)
+                {
+                    try
+                    {
+                        File.WriteAllBytes(
+                            Path.Combine(folder, $"{textureName}.bin"),
+                            txtr.BufferData);
+                    }
+                    catch (Exception rawWriteException)
+                    {
+                        Console.WriteLine($"Could not save raw GPU payload: {rawWriteException}");
+                    }
+                }
             }
         }
 
