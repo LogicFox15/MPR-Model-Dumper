@@ -19,7 +19,7 @@ namespace RetroStudioPlugin.Files.FileData
         /// Controls optional CHPR animation diagnostic output. Normal animation
         /// parsing and export are not disabled by this setting.
         /// </summary>
-        public static bool DiagnosticsEnabled { get; set; } = true;
+        public static bool DiagnosticsEnabled { get; set; } = false;
 
         public List<AnimationArrayEntry> animations = new List<AnimationArrayEntry>();
 
@@ -28,6 +28,7 @@ namespace RetroStudioPlugin.Files.FileData
             public int CharacterInfoIndex;
             public int AnimationIndex;
             public CHPR.SBaseInfo.AnimType? AnimationType;
+            public bool IsAdditive;
             public string UnsupportedReason;
             public uint OutputSlot;
             public uint Offset;
@@ -91,6 +92,7 @@ namespace RetroStudioPlugin.Files.FileData
                         CharacterInfoIndex = characterIndex,
                         AnimationIndex = animationIndex,
                         AnimationType = animation.BaseInfo?.Type,
+                        IsAdditive = animation.BaseInfo?.IsAdditive ?? false,
                         OutputSlot = (uint)(animation.BaseInfo != null ? animation.BaseInfo.Index : animationIndex),
                         Offset = (uint)animationIndex,
                         Animation = animation,
@@ -326,7 +328,9 @@ namespace RetroStudioPlugin.Files.FileData
                         : AbsContext.NodeSet.FindIndex(parentId);
 
                     string name = NamePool.GetString(AbsContext.NodeSet.NameSet, nodeIndex);
-                    string parentName = parentIndex >= 0 ? NamePool.GetString(AbsContext.NodeSet.NameSet, parentIndex) : null;
+                    string parentName = parentIndex >= 0
+                        ? NamePool.GetString(AbsContext.NodeSet.NameSet, parentIndex)
+                        : null;
 
                     bool hasWorld = Matrix4x4.Invert(
                         Matrix4x4.Transpose(inverseBind), out Matrix4x4 world);
@@ -725,17 +729,22 @@ namespace RetroStudioPlugin.Files.FileData
         public class SBaseInfo
         {
             public AnimType Type;
+            // Native CAnim::SBaseInfo::mFlags.
             public byte Unk1;
-
             public ushort Index;
+            public short AnimationId;
 
+            // Native CAnim::SBaseInfo flags, serialized as individual booleans.
             public byte Unk3;
-
+            public bool IsAdditive;
             public byte Unk4;
+            public bool HasFlag1;
             public byte Unk5;
-
+            public bool Flag1;
             public byte Unk6;
+            public bool HasFlag2;
             public byte Unk7;
+            public bool Flag2;
 
             public CPooledName PooledName;
 
@@ -744,13 +753,26 @@ namespace RetroStudioPlugin.Files.FileData
                 Type = (AnimType)reader.ReadByte();
                 Unk1 = reader.ReadByte();
                 Index = reader.ReadUInt16();
+                AnimationId = unchecked((short)Index);
+
+                // Native CAnim.cpp reads mAdditive, mHasFlag1, optional mFlag1,
+                // mHasFlag2, and optional mFlag2 in this exact order.
                 Unk3 = reader.ReadByte();
+                IsAdditive = Unk3 != 0;
                 Unk4 = reader.ReadByte();
-                if (Unk4 != 0)
+                HasFlag1 = Unk4 != 0;
+                if (HasFlag1)
+                {
                     Unk5 = reader.ReadByte();
+                    Flag1 = Unk5 != 0;
+                }
                 Unk6 = reader.ReadByte();
-                if (Unk6 != 0)
+                HasFlag2 = Unk6 != 0;
+                if (HasFlag2)
+                {
                     Unk7 = reader.ReadByte();
+                    Flag2 = Unk7 != 0;
+                }
 
                 PooledName = new CPooledName(reader);
             }
@@ -769,7 +791,13 @@ namespace RetroStudioPlugin.Files.FileData
             public ushort DataOffset;
             public ushort Unk3;
             public uint Unk4;
-            public float Scale;
+            public float FrameRate;
+            // Compatibility alias; native CAnimCompStream calls this mFrameRate.
+            public float Scale
+            {
+                get => FrameRate;
+                set => FrameRate = value;
+            }
             public ushort Unk6;
             public uint Unk7;
             public ushort Unk8;
@@ -787,7 +815,7 @@ namespace RetroStudioPlugin.Files.FileData
                 DataOffset = reader.ReadUInt16();
                 Unk3 = reader.ReadUInt16();
                 Unk4 = reader.ReadUInt32();
-                Scale = reader.ReadSingle();
+                FrameRate = reader.ReadSingle();
                 Unk6 = reader.ReadUInt16();
                 Unk7 = reader.ReadUInt32();
                 Unk8 = reader.ReadUInt16();
@@ -830,7 +858,7 @@ namespace RetroStudioPlugin.Files.FileData
                     writer.Write(DataOffset);
                     writer.Write(Unk3);
                     writer.Write(Unk4);
-                    writer.Write(Scale);
+                    writer.Write(FrameRate);
                     writer.Write(Unk6);
                     writer.Write(Unk7);
                     writer.Write(Unk8);
