@@ -299,6 +299,43 @@ namespace DKCTF
         }
 
         /// <summary>
+        /// Returns the complete deswizzled linear payload for PNG slice extraction.
+        /// Uses the same Prime 4-specific Tegra conversion as the DDS exporter.
+        /// </summary>
+        internal static byte[] DeswizzleLinearData(TXTR texture)
+        {
+            if (texture == null)
+                throw new ArgumentNullException(nameof(texture));
+            if (texture.TextureHeader == null)
+                throw new InvalidDataException("TXTR does not contain a HEAD chunk.");
+            if (texture.BufferData == null || texture.BufferData.Length == 0)
+                throw new InvalidDataException("TXTR does not contain decompressed GPU data.");
+            if (texture.MipSizes == null || texture.MipSizes.Length == 0)
+                throw new InvalidDataException("TXTR does not contain mip sizes.");
+
+            FormatInfo format = GetFormatInfo(texture.TextureHeader.Format);
+            TextureShape shape = GetTextureShape(texture.TextureHeader);
+            uint mipCount = texture.TextureHeader.MipCount;
+
+            if (mipCount == 0 || texture.MipSizes.Length != mipCount)
+                throw new InvalidDataException(
+                    $"TXTR mip count mismatch: header={mipCount}, parsed={texture.MipSizes.Length}.");
+
+            return TextureConverter.Deswizzle(
+                texture.TextureHeader.Width,
+                texture.TextureHeader.Height,
+                shape.Depth,
+                shape.PhysicalLayerCount,
+                mipCount,
+                (format.BlockWidth, format.BlockHeight, format.BlockDepth),
+                format.BytesPerBlockOrPixel,
+                0,
+                texture.BufferData,
+                target: 1,
+                is_orin: false);
+        }
+
+        /// <summary>
         /// Returns the Prime 4 texture type and converts the TXTR Depth field into
         /// the correct DDS concepts:
         ///   - for non-3D array textures, TXTR Depth is a layer count;
