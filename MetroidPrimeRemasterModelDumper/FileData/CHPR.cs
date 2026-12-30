@@ -662,6 +662,9 @@ namespace DKCTF
                 }
             }
 
+            // The runtime math for both modes is confirmed in the Prime 4 decompilation.
+            // Associating the operation names with these two runtime branches is the current
+            // bytecode interpretation and should be checked against a CHPR containing 0x06-0x09.
             private enum NativeScaleMode : byte
             {
                 None = 0,
@@ -678,6 +681,8 @@ namespace DKCTF
                 public int BoneIndex;
                 public byte Opcode;
                 public ushort SourceReference;
+                // Extra ushort present on 0x06/0x07. Its native data-block address is still
+                // opaque to this parser, so it is retained and reported rather than guessed.
                 public ushort ScaleReference;
                 public int SourceRowIndex;
                 public Matrix4x4 LocalTransform;
@@ -810,9 +815,9 @@ namespace DKCTF
                 assignment = null;
                 int rowIndex;
 
-                // These are the address encodings observed in the native handlers:
+                // These are the address encodings currently observed in the native handlers:
                 // 0x04/0x06/0x08 use a packed 8-byte-unit reference whose transform rows
-                // advance in five-unit steps; 0x05/0x07/0x09 index a seven-float TRS array.
+                // advance in five-unit steps; 0x05/0x07/0x09 index a seven-float rotation/translation row.
                 if (opcode == 0x04 || opcode == 0x06 || opcode == 0x08)
                 {
                     int offsetUnits = (sourceReference >> 6) & 0x3FF;
@@ -859,10 +864,11 @@ namespace DKCTF
                 if (data == null || rowIndex < 0)
                     return false;
 
-                // SAnimContext.Section4Data contains seven-float local TRS rows. This is the
-                // already-parsed native section, not a raw scan of the CHPR file. The current
-                // layout starts after a 4-byte header and has a 4-byte inter-bank pad after
-                // row 145 (the second bank is not needed by the reference rig, but is supported).
+                // SAnimContext.Section4Data contains the seven-float rotation/translation rows
+                // used by this path. Scale is handled separately by the scale-aware operations
+                // and the parent-scale rules below. This is the already-parsed native section,
+                // not a raw scan of the CHPR file. The current layout starts after a 4-byte
+                // header and has a 4-byte inter-bank pad after row 145.
                 const int firstRowOffset = 4;
                 const int rowSize = 7 * sizeof(float);
                 const int firstBankRows = 146;
