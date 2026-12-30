@@ -1460,7 +1460,9 @@ namespace DKCTF
                         $"sourceSlot={assignment.SourceReference & 0x3F}, sourceOffsetUnits={(assignment.SourceReference >> 6) & 0x3FF}, " +
                         $"row={assignment.SourceRowIndex}, " +
                         $"localT=({localPosition.X:F6},{localPosition.Y:F6},{localPosition.Z:F6})" +
-                        (assignment.HasUnappliedScaleSemantics ? $", scaleRef=0x{assignment.ScaleReference:X4} (scale semantics not yet applied)" : string.Empty) + ".");
+                        (assignment.HasScaleSemantics
+                            ? $", scaleMode={assignment.ScaleMode}, scaleRef=0x{assignment.ScaleReference:X4} (operand retained for diagnostics)"
+                            : string.Empty) + ".");
                 }
 
                 CHPR.DiagnosticLog($"[CHPR] Native abs-op transform scan (Section5 hierarchy preserved): streams={scan.StreamName}, " +
