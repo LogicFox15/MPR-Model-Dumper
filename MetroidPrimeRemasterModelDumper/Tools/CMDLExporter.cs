@@ -67,7 +67,13 @@ namespace EvilWithin2Tool
 
         private static List<IOBone> BuildBones(CHPR.CharacterInfo characterInfo)
         {
-            var bones = new List<IOBone>(characterInfo.Bones.Count);
+            if (characterInfo == null)
+                throw new ArgumentNullException(nameof(characterInfo));
+            if (characterInfo.Bones == null)
+                throw new InvalidDataException("CHPR CharacterInfo has no parsed skeleton bone list.");
+
+            int boneCount = characterInfo.Bones.Count;
+            var bones = new List<IOBone>(boneCount);
             foreach (CHPR.BoneData bone in characterInfo.Bones)
             {
                 if (!Matrix4x4.Decompose(bone.LocalTransform, out Vector3 scale,
@@ -77,51 +83,44 @@ namespace EvilWithin2Tool
                     rotation = Quaternion.Identity;
                     translation = Vector3.Zero;
                 }
-
-                bones.Add(new IOBone
-                {
-                    Name = bone.Name,
-                    Rotation = rotation,
-                    Scale = scale,
-                    Translation = translation
-                });
+                bones.Add(new IOBone { Name = bone.Name, Rotation = rotation, Scale = scale, Translation = translation });
             }
 
-            // Preserve the original first-match behavior for duplicate names while making
-            // parent lookup linear rather than scanning the full skeleton for every bone.
-            var firstBoneByName = new Dictionary<string, IOBone>(StringComparer.Ordinal);
-            foreach (IOBone bone in bones)
+            // Native parent indices refer to AbsContext.NodeSet order. Names may be duplicated.
+            int[] parentIndices = new int[boneCount];
+            for (int i = 0; i < boneCount; i++)
             {
-                // Match string equality from the previous FirstOrDefault implementation:
-                // null names never matched an empty parent-name string.
-                if (bone.Name == null)
-                    continue;
-
-                if (!firstBoneByName.ContainsKey(bone.Name))
-                    firstBoneByName.Add(bone.Name, bone);
-            }
-
-            for (int i = 0; i < bones.Count; i++)
-            {
-                string parentName = characterInfo.Bones[i].Parent;
-                if (parentName == null)
-                    continue;
-
-                if (firstBoneByName.TryGetValue(parentName, out IOBone parent) &&
-                    !ReferenceEquals(parent, bones[i]))
+                uint parentIndex = characterInfo.Bones[i].ParentIndex;
+                if (parentIndex == uint.MaxValue)
                 {
-                    parent.AddChild(bones[i]);
+                    parentIndices[i] = -1;
+                    continue;
                 }
+                if (parentIndex >= (uint)boneCount || parentIndex == (uint)i)
+                {
+                    Console.WriteLine($"[CHPR] WARNING: Bone {i} (\"{bones[i].Name}\") has invalid parent index {parentIndex}; exporting it as a root.");
+                    parentIndices[i] = -1;
+                    continue;
+                }
+                parentIndices[i] = (int)parentIndex;
             }
 
-            // Some character CHPRs contain root.move in the animation NodeSet,
-            // but not in CharacterInfo.Bones. CompStream can still animate it
-            // (typically via slot 3), so export a synthetic identity root and
-            // parent every existing hierarchy root beneath it. Only do this
-            // when the parsed AnimContext explicitly names root.move: some
-            // cooked CHPRs are generated for non-character assets and should
-            // not receive a speculative character root.
-            bool hasRootMoveBone = firstBoneByName.ContainsKey("root.move");
+            HashSet<int> cycleMembers = FindParentCycleMembers(parentIndices);
+            for (int i = 0; i < boneCount; i++)
+            {
+                int parentIndex = parentIndices[i];
+                if (parentIndex < 0)
+                    continue;
+                if (cycleMembers.Contains(i))
+                {
+                    Console.WriteLine($"[CHPR] WARNING: Bone {i} (\"{bones[i].Name}\") participates in a parent cycle; exporting this bone as a root.");
+                    continue;
+                }
+                bones[parentIndex].AddChild(bones[i]);
+            }
+
+            // Keep the existing conditional synthetic root.move behavior.
+            bool hasRootMoveBone = bones.Any(bone => string.Equals(bone.Name, "root.move", StringComparison.Ordinal));
             if (!hasRootMoveBone && HasAnimationNodeName(characterInfo, "root.move"))
             {
                 IOBone rootMove = new IOBone
@@ -131,24 +130,57 @@ namespace EvilWithin2Tool
                     Scale = Vector3.One,
                     Translation = Vector3.Zero
                 };
-
-                List<IOBone> existingRoots = bones
-                    .Where(bone => bone.Parent == null)
-                    .ToList();
-
+                List<IOBone> existingRoots = bones.Where(bone => bone.Parent == null).ToList();
                 foreach (IOBone root in existingRoots)
                     rootMove.AddChild(root);
-
                 bones.Insert(0, rootMove);
-                Console.WriteLine(
-                    $"[CHPR] Added synthetic root.move above {existingRoots.Count} existing rig root(s), " +
-                    "because AnimContext.NodeSet contains root.move but the parsed skeleton does not.");
+                Console.WriteLine($"[CHPR] Added synthetic root.move above {existingRoots.Count} existing rig root(s), because AnimContext.NodeSet contains root.move but the parsed skeleton does not.");
             }
-
             return bones;
         }
 
-        private static bool HasAnimationNodeName(CHPR.CharacterInfo characterInfo, string targetName)
+private static HashSet<int> FindParentCycleMembers(int[] parentIndices)
+        {
+            var cycleMembers = new HashSet<int>();
+            if (parentIndices == null || parentIndices.Length == 0)
+                return cycleMembers;
+
+            int count = parentIndices.Length;
+            byte[] state = new byte[count];
+            int[] activePathPosition = new int[count];
+            for (int i = 0; i < activePathPosition.Length; i++)
+                activePathPosition[i] = -1;
+
+            for (int start = 0; start < count; start++)
+            {
+                if (state[start] != 0)
+                    continue;
+                var path = new List<int>();
+                int current = start;
+                while (current >= 0 && current < count && state[current] == 0)
+                {
+                    state[current] = 1;
+                    activePathPosition[current] = path.Count;
+                    path.Add(current);
+                    current = parentIndices[current];
+                }
+                if (current >= 0 && current < count && state[current] == 1)
+                {
+                    int cycleStart = activePathPosition[current];
+                    if (cycleStart >= 0)
+                        for (int p = cycleStart; p < path.Count; p++)
+                            cycleMembers.Add(path[p]);
+                }
+                foreach (int visited in path)
+                {
+                    state[visited] = 2;
+                    activePathPosition[visited] = -1;
+                }
+            }
+            return cycleMembers;
+        }
+
+                private static bool HasAnimationNodeName(CHPR.CharacterInfo characterInfo, string targetName)
         {
             CHPR.SNodeSet nodeSet = characterInfo?.AnimContext?.NodeSet;
             if (nodeSet?.NodeIDs == null || characterInfo.NamePool == null)
