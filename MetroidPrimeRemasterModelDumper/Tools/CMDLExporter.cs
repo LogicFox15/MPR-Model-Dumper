@@ -139,7 +139,7 @@ namespace EvilWithin2Tool
             return bones;
         }
 
-private static HashSet<int> FindParentCycleMembers(int[] parentIndices)
+        private static HashSet<int> FindParentCycleMembers(int[] parentIndices)
         {
             var cycleMembers = new HashSet<int>();
             if (parentIndices == null || parentIndices.Length == 0)
@@ -180,7 +180,7 @@ private static HashSet<int> FindParentCycleMembers(int[] parentIndices)
             return cycleMembers;
         }
 
-                private static bool HasAnimationNodeName(CHPR.CharacterInfo characterInfo, string targetName)
+        private static bool HasAnimationNodeName(CHPR.CharacterInfo characterInfo, string targetName)
         {
             CHPR.SNodeSet nodeSet = characterInfo?.AnimContext?.NodeSet;
             if (nodeSet?.NodeIDs == null || characterInfo.NamePool == null)
