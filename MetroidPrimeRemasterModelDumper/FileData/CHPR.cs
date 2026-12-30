@@ -834,17 +834,10 @@ namespace DKCTF
                 if (!TryReadNativeLocalTrsRow(rowIndex, out Matrix4x4 localTransform))
                     return false;
 
-                NativeScaleMode scaleMode = opcode switch
-                {
-                    0x06:
-                    case 0x07:
-                        NativeScaleMode.InverseParentLocalScale,
-                    0x08:
-                    case 0x09:
-                        NativeScaleMode.InverseExtractedParentWorldScale,
-                    _:
-                        NativeScaleMode.None
-                };
+                NativeScaleMode scaleMode =
+                    (opcode == 0x06 || opcode == 0x07) ? NativeScaleMode.InverseParentLocalScale :
+                    (opcode == 0x08 || opcode == 0x09) ? NativeScaleMode.InverseExtractedParentWorldScale :
+                    NativeScaleMode.None;
 
                 assignment = new NativeTransformAssignment
                 {
@@ -1708,7 +1701,7 @@ namespace DKCTF
                             continue;
                         }
 
-                        if (!hasWorld[parent] || (hasSkinnedWorldAnchor != null && i < hasSkinnedWorldAnchor.Length && hasSkinnedWorldAnchor[i]))
+                        if (!hasWorld[parent])
                             continue;
 
                         Matrix4x4 localForComposition = local[i];
@@ -1741,6 +1734,9 @@ namespace DKCTF
                                 localForComposition = nativeLocal[i];
                             }
                         }
+
+                        if (hasSkinnedWorldAnchor != null && i < hasSkinnedWorldAnchor.Length && hasSkinnedWorldAnchor[i])
+                            continue;
 
                         Matrix4x4 composedWorld = localForComposition * world[parent];
                         if (!MatrixIsFinite(composedWorld))
