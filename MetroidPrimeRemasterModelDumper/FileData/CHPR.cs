@@ -264,6 +264,11 @@ namespace DKCTF
             public List<BoneData> Bones = new List<BoneData>();
             public List<SkinnedBoneData> SkinnedBones = new List<SkinnedBoneData>();
 
+            // Keep the complete native node table for parser/animation lookups. This separate
+            // set identifies only nodes that belong in the exported transform hierarchy.
+            public HashSet<int> TransformHierarchyNodeIndices = new HashSet<int>();
+            private readonly HashSet<int> NativeTransformRootIndices = new HashSet<int>();
+
             // Native absolute-operation entries provide the actual local TRS for many joints.
             // Keep these separate from skin-derived world-space bind matrices: the latter are
             // constraints, not a replacement for the joint's local transform.
@@ -516,6 +521,103 @@ namespace DKCTF
                 // CActionData event addresses through the packed code in SAbsContext's node
                 // table. Do this only after all of those native structures have been parsed.
                 BuildNativePoseAddressMap();
+                BuildTransformHierarchyNodeSet();
+            }
+
+            /// <summary>
+            /// Selects nodes that participate in the exported transform hierarchy without
+            /// discarding any entries from AbsContext.NodeSet. State/event entries generally
+            /// have no parent and are not referenced by skinning or native absolute transforms.
+            /// </summary>
+            private void BuildTransformHierarchyNodeSet()
+            {
+                TransformHierarchyNodeIndices.Clear();
+
+                int count = Bones?.Count ?? 0;
+                if (count == 0)
+                    return;
+
+                int parentedNodes = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    uint parentIndex = Bones[i].ParentIndex;
+                    if (parentIndex != uint.MaxValue &&
+                        parentIndex < (uint)count &&
+                        parentIndex != (uint)i)
+                    {
+                        TransformHierarchyNodeIndices.Add(i);
+                        parentedNodes++;
+                    }
+                }
+
+                int skinPaletteNodes = 0;
+                foreach (SkinnedBoneData skinnedBone in SkinnedBones)
+                {
+                    int nodeIndex = skinnedBone?.NodeIDX ?? -1;
+                    if (nodeIndex >= 0 && nodeIndex < count &&
+                        TransformHierarchyNodeIndices.Add(nodeIndex))
+                    {
+                        skinPaletteNodes++;
+                    }
+                }
+
+                int absoluteRootNodes = 0;
+                foreach (int rootIndex in NativeTransformRootIndices)
+                {
+                    if (rootIndex >= 0 && rootIndex < count &&
+                        TransformHierarchyNodeIndices.Add(rootIndex))
+                    {
+                        absoluteRootNodes++;
+                    }
+                }
+
+                int nativeLocalNodes = 0;
+                foreach (int nodeIndex in nativeLocalTransformAssignments.Keys)
+                {
+                    if (nodeIndex >= 0 && nodeIndex < count &&
+                        TransformHierarchyNodeIndices.Add(nodeIndex))
+                    {
+                        nativeLocalNodes++;
+                    }
+                }
+
+                // A selected child requires every ancestor to be present so exported
+                // ParentIndex relationships remain exact after filtering.
+                var selectedSnapshot = TransformHierarchyNodeIndices.ToArray();
+                foreach (int selectedIndex in selectedSnapshot)
+                {
+                    int current = selectedIndex;
+                    var visited = new HashSet<int>();
+                    while (current >= 0 && current < count && visited.Add(current))
+                    {
+                        uint parentIndex = Bones[current].ParentIndex;
+                        if (parentIndex == uint.MaxValue ||
+                            parentIndex >= (uint)count ||
+                            parentIndex == (uint)current)
+                        {
+                            break;
+                        }
+
+                        TransformHierarchyNodeIndices.Add((int)parentIndex);
+                        current = (int)parentIndex;
+                    }
+                }
+
+                int excluded = count - TransformHierarchyNodeIndices.Count;
+                CHPR.DiagnosticLog(
+                    $"[CHPR] Transform hierarchy selection: nativeNodes={count}, " +
+                    $"parentedNodes={parentedNodes}, additionalSkinNodes={skinPaletteNodes}, " +
+                    $"additionalAbsoluteRoots={absoluteRootNodes}, additionalNativeLocalNodes={nativeLocalNodes}, " +
+                    $"selectedTransformNodes={TransformHierarchyNodeIndices.Count}, excludedNonHierarchyNodes={excluded}.");
+
+                if (TransformHierarchyNodeIndices.Count == 0)
+                {
+                    // Unknown CHPR variants may omit all currently understood transform
+                    // references. Keep the legacy export behavior rather than emit an empty rig.
+                    CHPR.DiagnosticLog(
+                        "[CHPR] Transform hierarchy selection found no trustworthy nodes; " +
+                        "the exporter will retain the complete NodeSet as a compatibility fallback.");
+                }
             }
 
             private sealed class NativeAbsOperationScan
@@ -1292,6 +1394,13 @@ namespace DKCTF
                 }
 
                 nativeLocalTransformAssignments.Clear();
+                NativeTransformRootIndices.Clear();
+                foreach (int rootIndex in scan.RootCandidates)
+                {
+                    if (rootIndex >= 0 && rootIndex < Bones.Count)
+                        NativeTransformRootIndices.Add(rootIndex);
+                }
+
                 int ambiguousLocalTransformBones = 0;
                 foreach (var entry in scan.LocalTransformCandidates)
                 {
@@ -1324,7 +1433,9 @@ namespace DKCTF
                 {
                     Vector3 localPosition = assignment.LocalTransform.Translation;
                     CHPR.DiagnosticLog($"[CHPR] Native local transform: bone={assignment.BoneIndex} \"{Bones[assignment.BoneIndex].Name}\", " +
-                        $"opcode=0x{assignment.Opcode:X2}, source=0x{assignment.SourceReference:X4}, row={assignment.SourceRowIndex}, " +
+                        $"opcode=0x{assignment.Opcode:X2}, source=0x{assignment.SourceReference:X4}, " +
+                        $"sourceSlot={assignment.SourceReference & 0x3F}, sourceOffsetUnits={(assignment.SourceReference >> 6) & 0x3FF}, " +
+                        $"row={assignment.SourceRowIndex}, " +
                         $"localT=({localPosition.X:F6},{localPosition.Y:F6},{localPosition.Z:F6})" +
                         (assignment.HasUnappliedScaleSemantics ? $", scaleRef=0x{assignment.ScaleReference:X4} (scale semantics not yet applied)" : string.Empty) + ".");
                 }
