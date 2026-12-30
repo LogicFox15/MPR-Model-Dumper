@@ -41,7 +41,9 @@ namespace EvilWithin2Tool
             IOModel model = new IOModel();
             scene.Models.Add(model);
 
-            Console.WriteLine($"[CHPR] Preparing shared rig hierarchy: {characterInfo.Bones.Count} bones.");
+            int transformNodeCount = characterInfo.TransformHierarchyNodeIndices?.Count ?? 0;
+            Console.WriteLine($"[CHPR] Preparing shared rig hierarchy: nativeNodes={characterInfo.Bones.Count}, " +
+                $"selectedTransformNodes={(transformNodeCount > 0 ? transformNodeCount : characterInfo.Bones.Count)}.");
             List<IOBone> bones = BuildBones(characterInfo);
             Console.WriteLine($"[CHPR] Shared rig hierarchy prepared: {bones.Count} nodes.");
 
@@ -72,10 +74,26 @@ namespace EvilWithin2Tool
             if (characterInfo.Bones == null)
                 throw new InvalidDataException("CHPR CharacterInfo has no parsed skeleton bone list.");
 
-            int boneCount = characterInfo.Bones.Count;
-            var bones = new List<IOBone>(boneCount);
-            foreach (CHPR.BoneData bone in characterInfo.Bones)
+            int nativeNodeCount = characterInfo.Bones.Count;
+            List<int> sourceBoneIndices = characterInfo.TransformHierarchyNodeIndices != null &&
+                characterInfo.TransformHierarchyNodeIndices.Count > 0
+                    ? characterInfo.TransformHierarchyNodeIndices
+                        .Where(index => index >= 0 && index < nativeNodeCount)
+                        .OrderBy(index => index)
+                        .ToList()
+                    : Enumerable.Range(0, nativeNodeCount).ToList();
+
+            if (sourceBoneIndices.Count == 0)
             {
+                Console.WriteLine("[CHPR] WARNING: Transform hierarchy selection was empty; retaining the complete native NodeSet.");
+                sourceBoneIndices = Enumerable.Range(0, nativeNodeCount).ToList();
+            }
+
+            var exportIndexBySourceIndex = Enumerable.Repeat(-1, nativeNodeCount).ToArray();
+            var bones = new List<IOBone>(sourceBoneIndices.Count);
+            foreach (int sourceIndex in sourceBoneIndices)
+            {
+                CHPR.BoneData bone = characterInfo.Bones[sourceIndex];
                 if (!Matrix4x4.Decompose(bone.LocalTransform, out Vector3 scale,
                         out Quaternion rotation, out Vector3 translation))
                 {
@@ -83,26 +101,47 @@ namespace EvilWithin2Tool
                     rotation = Quaternion.Identity;
                     translation = Vector3.Zero;
                 }
-                bones.Add(new IOBone { Name = bone.Name, Rotation = rotation, Scale = scale, Translation = translation });
+
+                exportIndexBySourceIndex[sourceIndex] = bones.Count;
+                bones.Add(new IOBone
+                {
+                    Name = bone.Name,
+                    Rotation = rotation,
+                    Scale = scale,
+                    Translation = translation
+                });
             }
 
-            // Native parent indices refer to AbsContext.NodeSet order. Names may be duplicated.
+            // ParentIndex refers to the original AbsContext.NodeSet order. Remap it to
+            // the filtered export list; never resolve parents by possibly-duplicated names.
+            int boneCount = bones.Count;
             int[] parentIndices = new int[boneCount];
             for (int i = 0; i < boneCount; i++)
             {
-                uint parentIndex = characterInfo.Bones[i].ParentIndex;
-                if (parentIndex == uint.MaxValue)
+                int sourceIndex = sourceBoneIndices[i];
+                uint sourceParentIndex = characterInfo.Bones[sourceIndex].ParentIndex;
+                if (sourceParentIndex == uint.MaxValue)
                 {
                     parentIndices[i] = -1;
                     continue;
                 }
-                if (parentIndex >= (uint)boneCount || parentIndex == (uint)i)
+
+                if (sourceParentIndex >= (uint)nativeNodeCount || sourceParentIndex == (uint)sourceIndex)
                 {
-                    Console.WriteLine($"[CHPR] WARNING: Bone {i} (\"{bones[i].Name}\") has invalid parent index {parentIndex}; exporting it as a root.");
+                    Console.WriteLine($"[CHPR] WARNING: Native node {sourceIndex} (\"{bones[i].Name}\") has invalid parent index {sourceParentIndex}; exporting it as a root.");
                     parentIndices[i] = -1;
                     continue;
                 }
-                parentIndices[i] = (int)parentIndex;
+
+                int remappedParent = exportIndexBySourceIndex[(int)sourceParentIndex];
+                if (remappedParent < 0)
+                {
+                    Console.WriteLine($"[CHPR] WARNING: Native parent {sourceParentIndex} for node {sourceIndex} (\"{bones[i].Name}\") was not selected for the transform hierarchy; exporting it as a root.");
+                    parentIndices[i] = -1;
+                    continue;
+                }
+
+                parentIndices[i] = remappedParent;
             }
 
             HashSet<int> cycleMembers = FindParentCycleMembers(parentIndices);
@@ -113,7 +152,7 @@ namespace EvilWithin2Tool
                     continue;
                 if (cycleMembers.Contains(i))
                 {
-                    Console.WriteLine($"[CHPR] WARNING: Bone {i} (\"{bones[i].Name}\") participates in a parent cycle; exporting this bone as a root.");
+                    Console.WriteLine($"[CHPR] WARNING: Export node {i} (\"{bones[i].Name}\") participates in a parent cycle; exporting this node as a root.");
                     continue;
                 }
                 bones[parentIndex].AddChild(bones[i]);
