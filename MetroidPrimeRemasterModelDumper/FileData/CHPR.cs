@@ -406,13 +406,16 @@ namespace DKCTF
                 {
                     string boneName = NamePool.GetString(AbsContext.NodeSet.NameSet, i);
                     ushort parentID = AbsContext.Section5[i].Item1;
-                    int parentIndex = AbsContext.NodeSet.FindIndex(parentID);
 
-                    string parentName = "";
-                    if (parentIndex >= 0)
-                    {
-                        parentName = NamePool.GetString(AbsContext.NodeSet.NameSet, parentIndex);
-                    }
+                    // MPR's primary CCharInfo path treats 0xFFFF as the no-parent
+                    // sentinel. Resolve all other parent IDs against the absolute NodeSet.
+                    int parentIndex = parentID == ushort.MaxValue
+                        ? -1
+                        : AbsContext.NodeSet.FindIndex(parentID);
+
+                    string parentName = parentIndex >= 0
+                        ? NamePool.GetString(AbsContext.NodeSet.NameSet, parentIndex)
+                        : null;
 
                     Bones.Add(new BoneData()
                     {
@@ -445,8 +448,20 @@ namespace DKCTF
                     {
                         ushort boneID = renderContext.SkinnedMatrixBoneIDs[i];
                         int nodeIndex = AbsContext.NodeSet.FindIndex(boneID);
-                        string boneName = NamePool.GetString(AbsContext.NodeSet.NameSet, nodeIndex);
+                        string boneName;
+                        if (nodeIndex >= 0 && nodeIndex < Bones.Count)
+                        {
+                            boneName = Bones[nodeIndex].Name;
+                        }
+                        else
+                        {
+                            boneName = $"<unresolved-node-0x{boneID:X4}>";
+                            Console.WriteLine(
+                                $"[CHPR] WARNING: Render context {r}, skin matrix {i} references " +
+                                $"unknown skeleton node ID 0x{boneID:X4}.");
+                        }
 
+                        // Keep one entry for every palette slot and preserve source order.
                         SkinnedBones.Add(new SkinnedBoneData()
                         {
                             Name = boneName,
@@ -455,11 +470,6 @@ namespace DKCTF
                             RenderContextIndex = r,
                             SkinMatrixIndex = i
                         });
-
-                        if (nodeIndex < 0)
-                        {
-                            Console.WriteLine($"[CHPR] WARNING: Render context {r}, skin matrix {i} references unknown skeleton node ID 0x{boneID:X4}.");
-                        }
                     }
 
                     for (int i = 0; i < renderContext.SkinnedMatrixBoneIDs.Length; i++)
@@ -603,21 +613,47 @@ namespace DKCTF
                 return MakeNativeTransformKey(fragmentIndex, slot, offset);
             }
 
-            private static bool TryMapNativeMatrixOffsetToBoneIndex(ushort matrixOffset, int boneCount, out int boneIndex)
+            private bool TryMapNativeTransformAddressToBoneIndex(
+                int fragmentIndex,
+                ushort packedAddress,
+                int boneCount,
+                out int boneIndex)
             {
-                // Absolute transform handlers use offsets into an affine-transform buffer in
-                // 8-byte units. Each transform is 0x30 bytes (six 8-byte values), so matrix
-                // starts are divisible by six. These operands are not packed node IDs:
-                // 0x0138 -> 312 / 6 = matrix index 52.
                 boneIndex = -1;
-                if (matrixOffset % 6 != 0)
+                if (Bones == null || boneCount <= 0 || fragmentIndex < 0 || fragmentIndex > 7)
                     return false;
 
-                int index = matrixOffset / 6;
-                if (index >= boneCount)
+                // Prime 4's native transform address combines the fragment selected by
+                // opcode 0x03 with the packed slot/offset carried by the absolute-op stream.
+                int requestedKey = MakeNativeTransformKey(fragmentIndex, packedAddress);
+                if (requestedKey < 0)
                     return false;
 
-                boneIndex = index;
+                int resolvedIndex = -1;
+                int searchCount = Math.Min(boneCount, Bones.Count);
+                for (int i = 0; i < searchCount; i++)
+                {
+                    BoneData bone = Bones[i];
+                    if (bone == null)
+                        continue;
+
+                    int candidateKey = MakeNativeTransformKey(
+                        bone.NativeTransformFragment,
+                        bone.NativeTransformSlot,
+                        bone.NativeTransformOffset);
+                    if (candidateKey != requestedKey)
+                        continue;
+
+                    // Ambiguous packed addresses are not safe node mappings.
+                    if (resolvedIndex >= 0)
+                        return false;
+
+                    resolvedIndex = i;
+                }
+
+                if (resolvedIndex < 0)
+                    return false;
+                boneIndex = resolvedIndex;
                 return true;
             }
 
@@ -784,11 +820,10 @@ namespace DKCTF
                     return result;
                 }
 
-                // Opcode 0x03 selects destination and parent matrix buffers. For opcodes 0x04-0x09,
-                // operands 0/1 are qword indices into those 3x4 matrix arrays; one matrix occupies
-                // six qwords. Later operands vary by opcode: some are packed fragment addresses,
-                // while others index the quaternion array. Only operands 0/1 are used for the
-                // parent-candidate diagnostic below.
+                // Opcode 0x03 selects the destination and parent transform fragments.
+                // For opcodes 0x04-0x09, operands 0/1 are packed slot/offset addresses
+                // within those fragments. Resolve them against each bone's native
+                // fragment/slot/offset tuple; they are not linear matrix indices.
                 int destinationFragment = -1;
                 int parentFragment = -1;
                 int cursor = 0;
@@ -901,10 +936,10 @@ namespace DKCTF
                     }
                     else if (opcode >= 0x04 && opcode <= 0x09)
                     {
-                        // Native handlers use destination and parent qword indices within the
-                        // matrix arrays selected by abs_context_frag_ptrs. Operand 2's meaning
-                        // differs by opcode (packed transform address for 0x04/0x08, quaternion
-                        // index for 0x05/0x09, and variant-specific inputs for 0x06/0x07).
+                        // Native handlers use packed destination and parent addresses within
+                        // the fragments selected by abs_context_frag_ptrs. Operand 2's meaning
+                        // differs by opcode (local-transform reference for 0x04-0x09, with
+                        // additional scale inputs for 0x06/0x07).
                         ushort destinationAddress = ReadNativeOpU16(stream, cursor);
                         ushort parentAddress = ReadNativeOpU16(stream, cursor + 2);
                         ushort sourceReference = ReadNativeOpU16(stream, cursor + 4);
@@ -913,8 +948,8 @@ namespace DKCTF
 
                         int childIndex = -1;
                         int parentIndex = -1;
-                        bool destinationFound = TryMapNativeMatrixOffsetToBoneIndex(destinationAddress, Bones.Count, out childIndex);
-                        bool parentFound = TryMapNativeMatrixOffsetToBoneIndex(parentAddress, Bones.Count, out parentIndex);
+                        bool destinationFound = TryMapNativeTransformAddressToBoneIndex(destinationFragment, destinationAddress, Bones.Count, out childIndex);
+                        bool parentFound = TryMapNativeTransformAddressToBoneIndex(parentFragment, parentAddress, Bones.Count, out parentIndex);
 
                         if (!destinationFound)
                             result.UnmappedDestinationCount++;
@@ -945,9 +980,9 @@ namespace DKCTF
                             {
                                 uint existingParentIndex = Bones[childIndex].ParentIndex;
                                 bool existingParentMatches = existingParentIndex == (uint)parentIndex;
-                                result.SampledRelationships.Add($"op=0x{opcode:X2} destinationBufferSlot={destinationFragment} " +
-                                    $"destMatrixOffset=0x{destinationAddress:X4} (matrixIndex={childIndex}) child=\"{Bones[childIndex].Name}\" " +
-                                    $"parentBufferSlot={parentFragment} parentMatrixOffset=0x{parentAddress:X4} (matrixIndex={parentIndex}) " +
+                                result.SampledRelationships.Add($"op=0x{opcode:X2} destinationFragment={destinationFragment} " +
+                                    $"destPackedAddress=0x{destinationAddress:X4} (boneIndex={childIndex}) child=\"{Bones[childIndex].Name}\" " +
+                                    $"parentFragment={parentFragment} parentPackedAddress=0x{parentAddress:X4} (boneIndex={parentIndex}) " +
                                     $"parent=\"{Bones[parentIndex].Name}\" source=0x{sourceReference:X4} " +
                                     $"existingParentIndex={(existingParentIndex == uint.MaxValue ? -1 : (int)existingParentIndex)} " +
                                     $"existingParentMatches={existingParentMatches}" +
@@ -958,11 +993,11 @@ namespace DKCTF
                     else if (opcode == 0x0A)
                     {
                         // Ghidra's LAB_7100e57db0 consumes two ushorts: a source reference
-                        // followed by a destination qword offset in the matrix buffer. The
-                        // second operand, not the source reference, identifies the root bone.
+                        // followed by a packed destination address in the selected fragment.
+                        // The second operand, not the source reference, identifies the root bone.
                         result.RootInstructionCount++;
                         ushort destinationMatrixOffset = ReadNativeOpU16(stream, cursor + 2);
-                        if (TryMapNativeMatrixOffsetToBoneIndex(destinationMatrixOffset, Bones.Count, out int rootIndex))
+                        if (TryMapNativeTransformAddressToBoneIndex(destinationFragment, destinationMatrixOffset, Bones.Count, out int rootIndex))
                         {
                             result.RootCandidates.Add(rootIndex);
                             result.MappedRootInstructionCount++;
@@ -974,12 +1009,12 @@ namespace DKCTF
                     }
                     else if (opcode == 0x0C)
                     {
-                        // LAB_7100e57e90 reads a quaternion-array index followed by a destination
-                        // matrix qword index. The destination is the second ushort, and a full
-                        // 3x4 matrix spans six qwords.
+                        // LAB_7100e57e90 reads a quaternion-array index followed by a packed
+                        // destination address. The destination is the second ushort; resolve it
+                        // through the fragment selector rather than dividing it into a matrix index.
                         result.RootInstructionCount++;
                         ushort destinationMatrixOffset = ReadNativeOpU16(stream, cursor + 2);
-                        if (TryMapNativeMatrixOffsetToBoneIndex(destinationMatrixOffset, Bones.Count, out int rootIndex))
+                        if (TryMapNativeTransformAddressToBoneIndex(destinationFragment, destinationMatrixOffset, Bones.Count, out int rootIndex))
                         {
                             result.RootCandidates.Add(rootIndex);
                             result.MappedRootInstructionCount++;
@@ -1792,7 +1827,7 @@ namespace DKCTF
             {
                 for (int i = 0; i < NodeIDs.Length; i++)
                 {
-                    if ((NodeIDs[i] & 0xFFFF) == id)
+                    if ((NodeIDs[i] & 0xFFFF) == (id & 0xFFFF))
                     {
                         return i;
                     }
