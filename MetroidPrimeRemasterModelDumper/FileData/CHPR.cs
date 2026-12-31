@@ -1743,7 +1743,11 @@ namespace DKCTF
                             }
                         }
 
-                        if (hasSkinnedWorldAnchor != null && i < hasSkinnedWorldAnchor.Length && hasSkinnedWorldAnchor[i])
+                        // Both skin-derived and back-solved world transforms are bind-pose
+                        // constraints. A back-solved parent was recovered from a constrained
+                        // descendant, so replacing it with a forward composition would discard
+                        // the very position needed to reconstruct unskinned intermediate joints.
+                        if (worldSource[i] == 1 || worldSource[i] == 3)
                             continue;
 
                         Matrix4x4 composedWorld = localForComposition * world[parent];
@@ -1773,14 +1777,19 @@ namespace DKCTF
                         if (!hasParent)
                         {
                             bool hasSkinConstraint = hasSkinnedWorldAnchor != null && i < hasSkinnedWorldAnchor.Length && hasSkinnedWorldAnchor[i];
-                            if (!hasLocal[i] || (hasSkinConstraint && isNativeLocal[i] && MatrixMaxAbsDifference(local[i], world[i]) > 0.025f) ||
+                            bool hasBackSolvedWorldConstraint = worldSource[i] == 3;
+                            bool shouldOverrideNativeRootLocal =
+                                isNativeLocal[i] &&
+                                (hasSkinConstraint || hasBackSolvedWorldConstraint) &&
+                                MatrixMaxAbsDifference(local[i], world[i]) > 0.025f;
+                            if (!hasLocal[i] || shouldOverrideNativeRootLocal ||
                                 (!isNativeLocal[i] && MatrixMaxAbsDifference(local[i], world[i]) > 0.00001f))
                             {
-                                if (hasSkinConstraint && isNativeLocal[i] && MatrixMaxAbsDifference(local[i], world[i]) > 0.025f)
+                                if (shouldOverrideNativeRootLocal)
                                 {
                                     skinConstraintLocalOverrides++;
                                     if (skinOverrideSamples.Count < 10)
-                                        skinOverrideSamples.Add($"root bone={i} \"{Bones[i].Name}\" delta={MatrixMaxAbsDifference(local[i], world[i]):F5}");
+                                        skinOverrideSamples.Add($"root bone={i} \"{Bones[i].Name}\" delta={MatrixMaxAbsDifference(local[i], world[i]):F5}, worldSource={(hasBackSolvedWorldConstraint ? "back-solved" : "skinned")}");
                                     isNativeLocal[i] = false;
                                 }
                                 local[i] = world[i];
@@ -1799,13 +1808,16 @@ namespace DKCTF
 
                         bool hasSkinConstraintForBone = hasSkinnedWorldAnchor != null && i < hasSkinnedWorldAnchor.Length && hasSkinnedWorldAnchor[i];
                         float nativeLocalDelta = hasLocal[i] ? MatrixMaxAbsDifference(local[i], inferredLocal) : float.MaxValue;
-                        if (hasSkinConstraintForBone && isNativeLocal[i] && nativeLocalDelta > 0.025f)
+                        bool hasBackSolvedWorldConstraintForBone = worldSource[i] == 3;
+                        if ((hasSkinConstraintForBone || hasBackSolvedWorldConstraintForBone) &&
+                            isNativeLocal[i] && nativeLocalDelta > 0.025f)
                         {
                             skinConstraintLocalOverrides++;
                             if (skinOverrideSamples.Count < 10)
                             {
                                 float translationDelta = Vector3.Distance(local[i].Translation, inferredLocal.Translation);
-                                skinOverrideSamples.Add($"bone={i} \"{Bones[i].Name}\" matrixDelta={nativeLocalDelta:F5}, translationDelta={translationDelta:F5}");
+                                string constraintSource = hasBackSolvedWorldConstraintForBone ? "back-solved descendant" : "skinned bone";
+                                skinOverrideSamples.Add($"bone={i} \"{Bones[i].Name}\" source={constraintSource}, matrixDelta={nativeLocalDelta:F5}, translationDelta={translationDelta:F5}");
                             }
                             local[i] = inferredLocal;
                             isNativeLocal[i] = false;
