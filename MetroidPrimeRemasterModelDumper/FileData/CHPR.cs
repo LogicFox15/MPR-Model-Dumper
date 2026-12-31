@@ -264,6 +264,11 @@ namespace DKCTF
             public List<BoneData> Bones = new List<BoneData>();
             public List<SkinnedBoneData> SkinnedBones = new List<SkinnedBoneData>();
 
+            // Keep the complete native node table for parser/animation lookups. This separate
+            // set identifies only nodes that belong in the exported transform hierarchy.
+            public HashSet<int> TransformHierarchyNodeIndices = new HashSet<int>();
+            private readonly HashSet<int> NativeTransformRootIndices = new HashSet<int>();
+
             // Native absolute-operation entries provide the actual local TRS for many joints.
             // Keep these separate from skin-derived world-space bind matrices: the latter are
             // constraints, not a replacement for the joint's local transform.
@@ -406,13 +411,16 @@ namespace DKCTF
                 {
                     string boneName = NamePool.GetString(AbsContext.NodeSet.NameSet, i);
                     ushort parentID = AbsContext.Section5[i].Item1;
-                    int parentIndex = AbsContext.NodeSet.FindIndex(parentID);
 
-                    string parentName = "";
-                    if (parentIndex >= 0)
-                    {
-                        parentName = NamePool.GetString(AbsContext.NodeSet.NameSet, parentIndex);
-                    }
+                    // MPR's primary CCharInfo path treats 0xFFFF as the no-parent
+                    // sentinel. Resolve all other parent IDs against the absolute NodeSet.
+                    int parentIndex = parentID == ushort.MaxValue
+                        ? -1
+                        : AbsContext.NodeSet.FindIndex(parentID);
+
+                    string parentName = parentIndex >= 0
+                        ? NamePool.GetString(AbsContext.NodeSet.NameSet, parentIndex)
+                        : null;
 
                     Bones.Add(new BoneData()
                     {
@@ -445,8 +453,20 @@ namespace DKCTF
                     {
                         ushort boneID = renderContext.SkinnedMatrixBoneIDs[i];
                         int nodeIndex = AbsContext.NodeSet.FindIndex(boneID);
-                        string boneName = NamePool.GetString(AbsContext.NodeSet.NameSet, nodeIndex);
+                        string boneName;
+                        if (nodeIndex >= 0 && nodeIndex < Bones.Count)
+                        {
+                            boneName = Bones[nodeIndex].Name;
+                        }
+                        else
+                        {
+                            boneName = $"<unresolved-node-0x{boneID:X4}>";
+                            Console.WriteLine(
+                                $"[CHPR] WARNING: Render context {r}, skin matrix {i} references " +
+                                $"unknown skeleton node ID 0x{boneID:X4}.");
+                        }
 
+                        // Keep one entry for every palette slot and preserve source order.
                         SkinnedBones.Add(new SkinnedBoneData()
                         {
                             Name = boneName,
@@ -455,11 +475,6 @@ namespace DKCTF
                             RenderContextIndex = r,
                             SkinMatrixIndex = i
                         });
-
-                        if (nodeIndex < 0)
-                        {
-                            Console.WriteLine($"[CHPR] WARNING: Render context {r}, skin matrix {i} references unknown skeleton node ID 0x{boneID:X4}.");
-                        }
                     }
 
                     for (int i = 0; i < renderContext.SkinnedMatrixBoneIDs.Length; i++)
@@ -506,6 +521,103 @@ namespace DKCTF
                 // CActionData event addresses through the packed code in SAbsContext's node
                 // table. Do this only after all of those native structures have been parsed.
                 BuildNativePoseAddressMap();
+                BuildTransformHierarchyNodeSet();
+            }
+
+            /// <summary>
+            /// Selects nodes that participate in the exported transform hierarchy without
+            /// discarding any entries from AbsContext.NodeSet. State/event entries generally
+            /// have no parent and are not referenced by skinning or native absolute transforms.
+            /// </summary>
+            private void BuildTransformHierarchyNodeSet()
+            {
+                TransformHierarchyNodeIndices.Clear();
+
+                int count = Bones?.Count ?? 0;
+                if (count == 0)
+                    return;
+
+                int parentedNodes = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    uint parentIndex = Bones[i].ParentIndex;
+                    if (parentIndex != uint.MaxValue &&
+                        parentIndex < (uint)count &&
+                        parentIndex != (uint)i)
+                    {
+                        TransformHierarchyNodeIndices.Add(i);
+                        parentedNodes++;
+                    }
+                }
+
+                int skinPaletteNodes = 0;
+                foreach (SkinnedBoneData skinnedBone in SkinnedBones)
+                {
+                    int nodeIndex = skinnedBone?.NodeIDX ?? -1;
+                    if (nodeIndex >= 0 && nodeIndex < count &&
+                        TransformHierarchyNodeIndices.Add(nodeIndex))
+                    {
+                        skinPaletteNodes++;
+                    }
+                }
+
+                int absoluteRootNodes = 0;
+                foreach (int rootIndex in NativeTransformRootIndices)
+                {
+                    if (rootIndex >= 0 && rootIndex < count &&
+                        TransformHierarchyNodeIndices.Add(rootIndex))
+                    {
+                        absoluteRootNodes++;
+                    }
+                }
+
+                int nativeLocalNodes = 0;
+                foreach (int nodeIndex in nativeLocalTransformAssignments.Keys)
+                {
+                    if (nodeIndex >= 0 && nodeIndex < count &&
+                        TransformHierarchyNodeIndices.Add(nodeIndex))
+                    {
+                        nativeLocalNodes++;
+                    }
+                }
+
+                // A selected child requires every ancestor to be present so exported
+                // ParentIndex relationships remain exact after filtering.
+                var selectedSnapshot = TransformHierarchyNodeIndices.ToArray();
+                foreach (int selectedIndex in selectedSnapshot)
+                {
+                    int current = selectedIndex;
+                    var visited = new HashSet<int>();
+                    while (current >= 0 && current < count && visited.Add(current))
+                    {
+                        uint parentIndex = Bones[current].ParentIndex;
+                        if (parentIndex == uint.MaxValue ||
+                            parentIndex >= (uint)count ||
+                            parentIndex == (uint)current)
+                        {
+                            break;
+                        }
+
+                        TransformHierarchyNodeIndices.Add((int)parentIndex);
+                        current = (int)parentIndex;
+                    }
+                }
+
+                int excluded = count - TransformHierarchyNodeIndices.Count;
+                CHPR.DiagnosticLog(
+                    $"[CHPR] Transform hierarchy selection: nativeNodes={count}, " +
+                    $"parentedNodes={parentedNodes}, additionalSkinNodes={skinPaletteNodes}, " +
+                    $"additionalAbsoluteRoots={absoluteRootNodes}, additionalNativeLocalNodes={nativeLocalNodes}, " +
+                    $"selectedTransformNodes={TransformHierarchyNodeIndices.Count}, excludedNonHierarchyNodes={excluded}.");
+
+                if (TransformHierarchyNodeIndices.Count == 0)
+                {
+                    // Unknown CHPR variants may omit all currently understood transform
+                    // references. Keep the legacy export behavior rather than emit an empty rig.
+                    CHPR.DiagnosticLog(
+                        "[CHPR] Transform hierarchy selection found no trustworthy nodes; " +
+                        "the exporter will retain the complete NodeSet as a compatibility fallback.");
+                }
             }
 
             private sealed class NativeAbsOperationScan
@@ -550,19 +662,33 @@ namespace DKCTF
                 }
             }
 
+            // The runtime math for both modes is confirmed in the Prime 4 decompilation.
+            // Associating the operation names with these two runtime branches is the current
+            // bytecode interpretation and should be checked against a CHPR containing 0x06-0x09.
+            private enum NativeScaleMode : byte
+            {
+                None = 0,
+                // Runtime-equivalent to JointDesc::mIgnoresParentScale:
+                // remove the parent's local joint scale from this child's basis.
+                InverseParentLocalScale = 1,
+                // Runtime-equivalent to extracting scale from the parent's model-space
+                // matrix when the parent has no pose transform value.
+                InverseExtractedParentWorldScale = 2
+            }
+
             private sealed class NativeTransformAssignment
             {
                 public int BoneIndex;
                 public byte Opcode;
                 public ushort SourceReference;
+                // Extra ushort present on 0x06/0x07. Its native data-block address is still
+                // opaque to this parser, so it is retained and reported rather than guessed.
                 public ushort ScaleReference;
                 public int SourceRowIndex;
                 public Matrix4x4 LocalTransform;
+                public NativeScaleMode ScaleMode;
 
-                // Opcodes 0x06-0x09 have scale/inverse-scale handling in the native routine.
-                // Their quaternion/translation row is useful, but this first implementation
-                // does not pretend that the separate scale operand has been fully reproduced.
-                public bool HasUnappliedScaleSemantics => Opcode >= 0x06 && Opcode <= 0x09;
+                public bool HasScaleSemantics => ScaleMode != NativeScaleMode.None;
             }
 
             private static int GetNativeTransformFragment(uint packedNodeID)
@@ -603,18 +729,19 @@ namespace DKCTF
                 return MakeNativeTransformKey(fragmentIndex, slot, offset);
             }
 
-            private static bool TryMapNativeMatrixOffsetToBoneIndex(ushort matrixOffset, int boneCount, out int boneIndex)
+            private static bool TryMapNativeMatrixOffsetToBoneIndex(
+                ushort matrixOffset,
+                int boneCount,
+                out int boneIndex)
             {
-                // Absolute transform handlers use offsets into an affine-transform buffer in
-                // 8-byte units. Each transform is 0x30 bytes (six 8-byte values), so matrix
-                // starts are divisible by six. These operands are not packed node IDs:
-                // 0x0138 -> 312 / 6 = matrix index 52.
+                // Absolute-operation destination/parent operands are qword offsets
+                // into the native 3x4 matrix buffers. A matrix occupies six qwords.
                 boneIndex = -1;
                 if (matrixOffset % 6 != 0)
                     return false;
 
                 int index = matrixOffset / 6;
-                if (index >= boneCount)
+                if (index < 0 || index >= boneCount)
                     return false;
 
                 boneIndex = index;
@@ -688,9 +815,9 @@ namespace DKCTF
                 assignment = null;
                 int rowIndex;
 
-                // These are the address encodings observed in the native handlers:
+                // These are the address encodings currently observed in the native handlers:
                 // 0x04/0x06/0x08 use a packed 8-byte-unit reference whose transform rows
-                // advance in five-unit steps; 0x05/0x07/0x09 index a seven-float TRS array.
+                // advance in five-unit steps; 0x05/0x07/0x09 index a seven-float rotation/translation row.
                 if (opcode == 0x04 || opcode == 0x06 || opcode == 0x08)
                 {
                     int offsetUnits = (sourceReference >> 6) & 0x3FF;
@@ -712,6 +839,11 @@ namespace DKCTF
                 if (!TryReadNativeLocalTrsRow(rowIndex, out Matrix4x4 localTransform))
                     return false;
 
+                NativeScaleMode scaleMode =
+                    (opcode == 0x06 || opcode == 0x07) ? NativeScaleMode.InverseParentLocalScale :
+                    (opcode == 0x08 || opcode == 0x09) ? NativeScaleMode.InverseExtractedParentWorldScale :
+                    NativeScaleMode.None;
+
                 assignment = new NativeTransformAssignment
                 {
                     BoneIndex = boneIndex,
@@ -719,7 +851,8 @@ namespace DKCTF
                     SourceReference = sourceReference,
                     ScaleReference = scaleReference,
                     SourceRowIndex = rowIndex,
-                    LocalTransform = localTransform
+                    LocalTransform = localTransform,
+                    ScaleMode = scaleMode
                 };
                 return true;
             }
@@ -731,10 +864,11 @@ namespace DKCTF
                 if (data == null || rowIndex < 0)
                     return false;
 
-                // SAnimContext.Section4Data contains seven-float local TRS rows. This is the
-                // already-parsed native section, not a raw scan of the CHPR file. The current
-                // layout starts after a 4-byte header and has a 4-byte inter-bank pad after
-                // row 145 (the second bank is not needed by the reference rig, but is supported).
+                // SAnimContext.Section4Data contains the seven-float rotation/translation rows
+                // used by this path. Scale is handled separately by the scale-aware operations
+                // and the parent-scale rules below. This is the already-parsed native section,
+                // not a raw scan of the CHPR file. The current layout starts after a 4-byte
+                // header and has a 4-byte inter-bank pad after row 145.
                 const int firstRowOffset = 4;
                 const int rowSize = 7 * sizeof(float);
                 const int firstBankRows = 146;
@@ -784,11 +918,9 @@ namespace DKCTF
                     return result;
                 }
 
-                // Opcode 0x03 selects destination and parent matrix buffers. For opcodes 0x04-0x09,
-                // operands 0/1 are qword indices into those 3x4 matrix arrays; one matrix occupies
-                // six qwords. Later operands vary by opcode: some are packed fragment addresses,
-                // while others index the quaternion array. Only operands 0/1 are used for the
-                // parent-candidate diagnostic below.
+                // Opcode 0x03 selects the destination and parent matrix buffers.
+                // For opcodes 0x04-0x09, operands 0/1 are qword offsets into those 3x4
+                // matrix arrays. One matrix occupies six qwords.
                 int destinationFragment = -1;
                 int parentFragment = -1;
                 int cursor = 0;
@@ -903,8 +1035,8 @@ namespace DKCTF
                     {
                         // Native handlers use destination and parent qword indices within the
                         // matrix arrays selected by abs_context_frag_ptrs. Operand 2's meaning
-                        // differs by opcode (packed transform address for 0x04/0x08, quaternion
-                        // index for 0x05/0x09, and variant-specific inputs for 0x06/0x07).
+                        // differs by opcode and supplies the local-transform reference or
+                        // quaternion-array index, with extra scale inputs for 0x06/0x07.
                         ushort destinationAddress = ReadNativeOpU16(stream, cursor);
                         ushort parentAddress = ReadNativeOpU16(stream, cursor + 2);
                         ushort sourceReference = ReadNativeOpU16(stream, cursor + 4);
@@ -1283,6 +1415,13 @@ namespace DKCTF
                 }
 
                 nativeLocalTransformAssignments.Clear();
+                NativeTransformRootIndices.Clear();
+                foreach (int rootIndex in scan.RootCandidates)
+                {
+                    if (rootIndex >= 0 && rootIndex < Bones.Count)
+                        NativeTransformRootIndices.Add(rootIndex);
+                }
+
                 int ambiguousLocalTransformBones = 0;
                 foreach (var entry in scan.LocalTransformCandidates)
                 {
@@ -1290,11 +1429,15 @@ namespace DKCTF
                     if (assignments == null || assignments.Count == 0 || entry.Key < 0 || entry.Key >= Bones.Count)
                         continue;
 
-                    // Prefer the direct composition handlers over the scale-compensation
-                    // variants when a destination has multiple native assignments.
+                    // A scale-aware operation carries more information than its plain
+                    // relative-transform counterpart, so prefer it when both target a node.
                     NativeTransformAssignment selected = assignments
-                        .OrderBy(a => a.HasUnappliedScaleSemantics ? 1 : 0)
-                        .ThenBy(a => a.Opcode == 0x04 ? 0 : a.Opcode == 0x05 ? 1 : 2)
+                        .OrderByDescending(a => a.HasScaleSemantics)
+                        .ThenBy(a => a.ScaleMode == NativeScaleMode.InverseParentLocalScale ? 0 :
+                                     a.ScaleMode == NativeScaleMode.InverseExtractedParentWorldScale ? 1 : 2)
+                        .ThenBy(a => a.Opcode == 0x04 ? 0 : a.Opcode == 0x05 ? 1 :
+                                     a.Opcode == 0x06 ? 2 : a.Opcode == 0x07 ? 3 :
+                                     a.Opcode == 0x08 ? 4 : a.Opcode == 0x09 ? 5 : 6)
                         .First();
                     int distinctRows = assignments.Select(a => a.SourceRowIndex).Distinct().Count();
                     if (distinctRows > 1)
@@ -1302,9 +1445,13 @@ namespace DKCTF
                     nativeLocalTransformAssignments[entry.Key] = selected;
                 }
 
-                int nativeLocalScaleVariantCount = nativeLocalTransformAssignments.Values.Count(a => a.HasUnappliedScaleSemantics);
+                int inverseParentLocalScaleCount = nativeLocalTransformAssignments.Values.Count(
+                    a => a.ScaleMode == NativeScaleMode.InverseParentLocalScale);
+                int inverseExtractedParentWorldScaleCount = nativeLocalTransformAssignments.Values.Count(
+                    a => a.ScaleMode == NativeScaleMode.InverseExtractedParentWorldScale);
                 CHPR.DiagnosticLog($"[CHPR] Native local-transform rows decoded: assignments={nativeLocalTransformAssignments.Count}, " +
-                    $"ambiguousBones={ambiguousLocalTransformBones}, scaleVariantAssignments={nativeLocalScaleVariantCount}, " +
+                    $"ambiguousBones={ambiguousLocalTransformBones}, inverseParentLocalScale={inverseParentLocalScaleCount}, " +
+                    $"inverseExtractedParentWorldScale={inverseExtractedParentWorldScaleCount}, " +
                     $"section4Bytes={AnimContext?.Section4Data?.Length ?? 0}, rowStride=28, rowHeaderBytes=4.");
 
                 foreach (var assignment in nativeLocalTransformAssignments.Values
@@ -1315,9 +1462,13 @@ namespace DKCTF
                 {
                     Vector3 localPosition = assignment.LocalTransform.Translation;
                     CHPR.DiagnosticLog($"[CHPR] Native local transform: bone={assignment.BoneIndex} \"{Bones[assignment.BoneIndex].Name}\", " +
-                        $"opcode=0x{assignment.Opcode:X2}, source=0x{assignment.SourceReference:X4}, row={assignment.SourceRowIndex}, " +
+                        $"opcode=0x{assignment.Opcode:X2}, source=0x{assignment.SourceReference:X4}, " +
+                        $"sourceSlot={assignment.SourceReference & 0x3F}, sourceOffsetUnits={(assignment.SourceReference >> 6) & 0x3FF}, " +
+                        $"row={assignment.SourceRowIndex}, " +
                         $"localT=({localPosition.X:F6},{localPosition.Y:F6},{localPosition.Z:F6})" +
-                        (assignment.HasUnappliedScaleSemantics ? $", scaleRef=0x{assignment.ScaleReference:X4} (scale semantics not yet applied)" : string.Empty) + ".");
+                        (assignment.HasScaleSemantics
+                            ? $", scaleMode={assignment.ScaleMode}, scaleRef=0x{assignment.ScaleReference:X4} (operand retained for diagnostics)"
+                            : string.Empty) + ".");
                 }
 
                 CHPR.DiagnosticLog($"[CHPR] Native abs-op transform scan (Section5 hierarchy preserved): streams={scan.StreamName}, " +
@@ -1349,6 +1500,59 @@ namespace DKCTF
                        IsFiniteFloat(m.M41) && IsFiniteFloat(m.M42) && IsFiniteFloat(m.M43) && IsFiniteFloat(m.M44);
             }
 
+            // System.Numerics matrices are the transpose of the row-basis matrices used by
+            // the Prime 4 runtime. Consequently, the runtime's three basis-column lengths
+            // are the lengths of rows 1-3 here.
+            private static bool TryGetNativeTransformScale(Matrix4x4 matrix, out Vector3 scale)
+            {
+                float sx = (float)Math.Sqrt(matrix.M11 * matrix.M11 + matrix.M12 * matrix.M12 + matrix.M13 * matrix.M13);
+                float sy = (float)Math.Sqrt(matrix.M21 * matrix.M21 + matrix.M22 * matrix.M22 + matrix.M23 * matrix.M23);
+                float sz = (float)Math.Sqrt(matrix.M31 * matrix.M31 + matrix.M32 * matrix.M32 + matrix.M33 * matrix.M33);
+
+                scale = new Vector3(sx, sy, sz);
+                const float minimumUsableScale = 1.0e-8f;
+                return IsFiniteFloat(sx) && IsFiniteFloat(sy) && IsFiniteFloat(sz) &&
+                       sx > minimumUsableScale && sy > minimumUsableScale && sz > minimumUsableScale;
+            }
+
+            // Mirrors the runtime's LocalRowsUnscaled(): apply inverse parent scale to
+            // the child's 3x3 basis, but do not scale the child translation.
+            private static bool TryApplyInverseNativeScale(
+                Matrix4x4 local,
+                Vector3 parentScale,
+                out Matrix4x4 adjustedLocal)
+            {
+                adjustedLocal = local;
+                const float minimumUsableScale = 1.0e-8f;
+                if (!IsFiniteFloat(parentScale.X) || !IsFiniteFloat(parentScale.Y) || !IsFiniteFloat(parentScale.Z) ||
+                    Math.Abs(parentScale.X) <= minimumUsableScale ||
+                    Math.Abs(parentScale.Y) <= minimumUsableScale ||
+                    Math.Abs(parentScale.Z) <= minimumUsableScale)
+                {
+                    return false;
+                }
+
+                float inverseX = 1.0f / parentScale.X;
+                float inverseY = 1.0f / parentScale.Y;
+                float inverseZ = 1.0f / parentScale.Z;
+
+                // Scale columns of the transposed System.Numerics matrix. M41-M43
+                // remain unchanged, matching the runtime's unscaled translation fields.
+                adjustedLocal.M11 *= inverseX;
+                adjustedLocal.M21 *= inverseX;
+                adjustedLocal.M31 *= inverseX;
+
+                adjustedLocal.M12 *= inverseY;
+                adjustedLocal.M22 *= inverseY;
+                adjustedLocal.M32 *= inverseY;
+
+                adjustedLocal.M13 *= inverseZ;
+                adjustedLocal.M23 *= inverseZ;
+                adjustedLocal.M33 *= inverseZ;
+
+                return MatrixIsFinite(adjustedLocal);
+            }
+
             private static float MatrixMaxAbsDifference(Matrix4x4 a, Matrix4x4 b)
             {
                 float max = 0.0f;
@@ -1376,9 +1580,13 @@ namespace DKCTF
                 Matrix4x4[] local = new Matrix4x4[count];
                 bool[] hasLocal = new bool[count];
                 bool[] isNativeLocal = new bool[count];
+                // Preserve the unmodified native local matrix: scale compensation is
+                // recomputed against the current parent transform on each iteration.
+                Matrix4x4[] nativeLocal = new Matrix4x4[count];
+                bool[] hasNativeLocal = new bool[count];
+                bool[] scaleCompensationApplied = new bool[count];
 
                 int directLocalCount = 0;
-                int scaleVariantCount = 0;
                 int skinConstraintLocalOverrides = 0;
                 List<string> skinOverrideSamples = new List<string>();
                 foreach (var entry in nativeLocalTransformAssignments)
@@ -1389,11 +1597,11 @@ namespace DKCTF
                         continue;
 
                     local[index] = assignment.LocalTransform;
+                    nativeLocal[index] = assignment.LocalTransform;
+                    hasNativeLocal[index] = true;
                     hasLocal[index] = true;
                     isNativeLocal[index] = true;
                     directLocalCount++;
-                    if (assignment.HasUnappliedScaleSemantics)
-                        scaleVariantCount++;
                 }
 
                 int skinAnchorCount = 0;
@@ -1442,7 +1650,31 @@ namespace DKCTF
                         if (parent == uint.MaxValue || parent >= (uint)count || parent == (uint)i || hasWorld[parent])
                             continue;
 
-                        if (Matrix4x4.Invert(local[i], out Matrix4x4 inverseLocal))
+                        Matrix4x4 localForBackSolve = local[i];
+                        if (isNativeLocal[i] && nativeLocalTransformAssignments.TryGetValue(i, out NativeTransformAssignment backSolveAssignment))
+                        {
+                            if (backSolveAssignment.ScaleMode == NativeScaleMode.InverseExtractedParentWorldScale)
+                            {
+                                // This mode needs the parent's accumulated matrix, which is
+                                // exactly the world transform currently being back-solved.
+                                continue;
+                            }
+
+                            if (backSolveAssignment.ScaleMode == NativeScaleMode.InverseParentLocalScale)
+                            {
+                                Matrix4x4 parentLocalForScale = isNativeLocal[parent] && hasNativeLocal[parent]
+                                    ? nativeLocal[parent]
+                                    : local[parent];
+                                if (!hasLocal[parent] ||
+                                    !TryGetNativeTransformScale(parentLocalForScale, out Vector3 parentLocalScale) ||
+                                    !TryApplyInverseNativeScale(nativeLocal[i], parentLocalScale, out localForBackSolve))
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if (Matrix4x4.Invert(localForBackSolve, out Matrix4x4 inverseLocal))
                         {
                             Matrix4x4 inferredParentWorld = inverseLocal * world[i];
                             if (MatrixIsFinite(inferredParentWorld))
@@ -1477,10 +1709,44 @@ namespace DKCTF
                             continue;
                         }
 
-                        if (!hasWorld[parent] || (hasSkinnedWorldAnchor != null && i < hasSkinnedWorldAnchor.Length && hasSkinnedWorldAnchor[i]))
+                        if (!hasWorld[parent])
                             continue;
 
-                        Matrix4x4 composedWorld = local[i] * world[parent];
+                        Matrix4x4 localForComposition = local[i];
+                        if (isNativeLocal[i] &&
+                            nativeLocalTransformAssignments.TryGetValue(i, out NativeTransformAssignment compositionAssignment) &&
+                            compositionAssignment.ScaleMode != NativeScaleMode.None)
+                        {
+                            Matrix4x4 parentScaleSource;
+                            if (compositionAssignment.ScaleMode == NativeScaleMode.InverseParentLocalScale)
+                            {
+                                parentScaleSource = isNativeLocal[parent] && hasNativeLocal[parent]
+                                    ? nativeLocal[parent]
+                                    : local[parent];
+                            }
+                            else
+                            {
+                                parentScaleSource = world[parent];
+                            }
+
+                            if (TryGetNativeTransformScale(parentScaleSource, out Vector3 parentScale) &&
+                                TryApplyInverseNativeScale(nativeLocal[i], parentScale, out localForComposition))
+                            {
+                                local[i] = localForComposition;
+                                scaleCompensationApplied[i] = true;
+                            }
+                            else
+                            {
+                                // Leave the raw local transform intact rather than allowing
+                                // a zero/invalid scale to inject infinities into the hierarchy.
+                                localForComposition = nativeLocal[i];
+                            }
+                        }
+
+                        if (hasSkinnedWorldAnchor != null && i < hasSkinnedWorldAnchor.Length && hasSkinnedWorldAnchor[i])
+                            continue;
+
+                        Matrix4x4 composedWorld = localForComposition * world[parent];
                         if (!MatrixIsFinite(composedWorld))
                             continue;
 
@@ -1614,12 +1880,19 @@ namespace DKCTF
 
                 int unskinnedWithNativeLocal = nativeLocalTransformAssignments.Keys.Count(i => i >= 0 && i < count && !skinnedBoneIndices.Contains(i));
                 int unskinnedMissingWorld = Enumerable.Range(0, count).Count(i => !skinnedBoneIndices.Contains(i) && !hasWorld[i]);
+                int scaleCompensatedCount = Enumerable.Range(0, count).Count(i => scaleCompensationApplied[i]);
+                int scaleCompensationUnresolvedCount = nativeLocalTransformAssignments.Values.Count(a =>
+                    a != null && a.ScaleMode != NativeScaleMode.None &&
+                    a.BoneIndex >= 0 && a.BoneIndex < count &&
+                    Bones[a.BoneIndex].ParentIndex != uint.MaxValue &&
+                    Bones[a.BoneIndex].ParentIndex < (uint)count &&
+                    !scaleCompensationApplied[a.BoneIndex]);
                 CHPR.DiagnosticLog($"[CHPR] Bind-pose reconstruction: bones={count}, skinWorldAnchors={skinAnchorCount}, " +
                     $"nativeLocalRows={directLocalCount} (unskinned={unskinnedWithNativeLocal}), inferredLocals={inferredLocalCount}, " +
                     $"forwardWorlds={forwardWorldCount}, backSolvedWorlds={backSolvedWorldCount}, " +
                     $"unresolvedWorlds={unresolvedWorldCount} (unskinned={unskinnedMissingWorld}), iterations={completedIterations}, " +
                     $"skinConstraintLocalOverrides={skinConstraintLocalOverrides}, skinConstraintMismatches={skinConstraintMismatches}, " +
-                    $"scaleVariantsNotFullyApplied={scaleVariantCount}.");
+                    $"scaleCompensated={scaleCompensatedCount}, scaleCompensationUnresolved={scaleCompensationUnresolvedCount}.");
                 foreach (string sample in skinOverrideSamples)
                     CHPR.DiagnosticLog($"[CHPR] Skin-derived local override: {sample}.");
                 foreach (string sample in mismatchSamples)
@@ -1792,7 +2065,7 @@ namespace DKCTF
             {
                 for (int i = 0; i < NodeIDs.Length; i++)
                 {
-                    if ((NodeIDs[i] & 0xFFFF) == id)
+                    if ((NodeIDs[i] & 0xFFFF) == (id & 0xFFFF))
                     {
                         return i;
                     }
